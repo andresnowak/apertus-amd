@@ -3538,6 +3538,682 @@ At submission there were 29 eligible idle `cscs` nodes after exclusions and no o
 Job `766741` was submitted once, the guard was restored, and the [frozen run](../../artifacts/experiment-data/runs/chonk-native-fnuz-sync-save-i910bfcf936d3/20261127T144824Z-28413158/) is retained separately.
 No restart was submitted.
 
+###### `766741` outcome: update completed, checkpoint plan gather failed
+
+All 64 ranks completed gradient finalization and a finite, unskipped optimizer update, entered the synchronous save, and generated the requested checkpoint state.
+Gradient norm was **2.683378935** and LM loss was **12.707298279**.
+No rank returned from the save.
+Ranks 22 (`nid002930`) and 26 (`nid002934`) reported RCCL/NCCL internal error 3 during the 64-rank checkpoint plan `gather_object` to rank 0.
+Their logs show `NET/OFI Couldn't enable endpoint … Invalid resource domain` before the gather returned an error.
+This localizes the observed failure to save-plan communication, not tensor serialization or a demonstrated disk-space failure.
+The `iter_0000001` directory contained only `common.pt`, with no shards, distributed metadata, or iteration tracker.
+The partial output is retained, is not restartable, and must not be selected for load.
+Only job `766741` was cancelled, at **18:33**, after both rank errors were recorded.
+The launch guard remains in place; no retry or restart was submitted.
+Next, inspect the pinned writer's checkpoint planning and finalize collectives for a save-only remedy that leaves the training fabric and tensor path unchanged.
+
+###### Checkpoint-only Gloo metadata: signed handoff
+
+The traceback from `766741` reaches the pinned writer's `save_state_dict_async_plan` at `gather_object(local_plan)`; the writer hadn't reached `prepare_write_data`.
+The pinned writer normally passes no process group, which makes the checkpoint planning gather use the default 64-rank RCCL group.
+The same wrapper is reused to gather write results and broadcast the save status, so changing only the first gather would leave the second metadata exchange on the original path.
+The logs show endpoint enablement failing with `Invalid resource domain`; they do not distinguish endpoint exhaustion from other causes.
+
+Worktree: `/ritom/scratch/cscs/boeschf/megatron/amd-chonk-checkpoint-metadata-gloo`.
+Branch: `experiment/amd-chonk-checkpoint-metadata-gloo`.
+Sole parent: `2988ed82702cb97eef6e23c1cfa263c69f594d9a`.
+Expected tree: `afca813f7f49023396d93c8dbd6c8c8418b32d32`.
+Suggested signed subject: `Isolate synchronous torch_dist save metadata on Gloo`.
+
+| Reviewed file | Expected Git blob |
+|---|---|
+| `megatron/core/dist_checkpointing/strategies/state_dict_saver.py` | `fa200bb87b0b545b073c50483cee5354901fec57` |
+| `megatron/core/dist_checkpointing/strategies/torch.py` | `da83fae3edc68a8f5e014781056a3b70ff2d4ec2` |
+| `megatron/training/arguments.py` | `f43bb4733c637639dffe62743b189e48942513cc` |
+| `megatron/training/checkpointing.py` | `cd8837dbe8dc51bf4b49ed15b311c41c0277c292` |
+| `tests/test_utils/python_scripts/qualify_checkpoint_metadata_gloo.py` | `c389ffad48f94605424e5b7ac0052cd1e56b9d21` |
+
+`--ckpt-save-metadata-gloo` defaults off and is restricted to synchronous streamed `torch_dist` saves without cached plans or non-persistent checkpoints.
+With it enabled, a temporary world-size Gloo group with a five-minute metadata timeout spans planning and write-result finalization, including a one-element CPU status broadcast.
+The existing save barriers, checkpoint sharding, streamed tensor writes, checkpoint format, load path, and all training transports stay unchanged.
+There is no runtime patch, offload, fallback or change to the training deadline.
+
+**213 focused CPU checks passed**, including four offline source checks; no unsigned Megatron code was imported or run.
+The signed fixture is intended to exercise the real writer with an RCCL default group on multiple nodes, verify both Gloo exchanges and the CPU status broadcast, and load the tiny BF16/FP32 shards and object state bitwise with the unchanged loader.
+After signing, verify the exact signer, sole parent, tree, blobs and frozen archive before proposing the separately approved multi-node fixture launch.
+A passing fixture would not qualify a 64-rank full checkpoint; that would still require the matched full-depth save and a new, separately approved restart after it passes.
+No commit, launch, retry or restart was performed, and the `766741` partial checkpoint remains untouched.
+
+###### Signed Gloo checkpoint writer round-trip: exact launch review
+
+Verified user-signed `3dc64dcdc88860f3ca6bd160e526dd38abc7a561` from the clean dedicated checkout against the pinned signer, sole parent, expected tree and all five reviewed blobs above.
+The [retained archive](../../artifacts/experiment-data/sources/3dc64dcdc88860f3ca6bd160e526dd38abc7a561/) matches those blobs; all other regular-file manifest entries match the signed parent.
+**220 focused CPU checks passed**; the writer has not run on GPU.
+
+Run the signed fixture on two MI300A nodes with four ranks each.
+Require the native streamed writer to gather both save plans and write receipts over the same CPU Gloo group, broadcast save status on CPU, and preserve the default RCCL group.
+Require an exact round-trip of the tiny BF16 weight, FP32 optimizer-moment fixture, rank-local object, and iteration via the unchanged loader.
+Each rank must report verified source imports and a unique success receipt, and the eight shards and three sidecars must be present.
+The Gloo group uses `hsn0`; the fixture keeps the reviewed RCCL/OFI settings for its default process group.
+It does not run the model, load FLA, run an optimizer update, or qualify a full-depth restart.
+The partial `766741` output is not used.
+
+| Reviewed input | SHA-256 |
+|---|---|
+| Retained `source.tar` | `4ed58b1db3fee448092739c8c9863e139ee08a56875904bb2626d2328906d620` |
+| Retained `manifest.json` | `b533549a0081d8986b086fdbd210dcf3df1c7aebb4f5014c15b2de10d4258d2d` |
+| Guarded [experiment declaration](../chonk-ckpt-metadata-gloo-i910bfcf936d3/experiment.toml) | `9588f36511e73bdf7aa33e4083ee5c06d212ee6ae371e077b050fc9bce45131e` |
+| [Validator](../validation/checkpoint_metadata_gloo.py) | `412d479ee58e92b2f2152c33d799dd34316428a3c1df2433a5b2da336df7f1ec` |
+| Site `config.toml` | `41f3c888536d9c99332087b9d3fb80c5d1cfaa86d299bc0457b1dae998769786` |
+
+Use two new exclusive x86-64 Beverin `csstaff` / `mi300` nodes on `cscs`, four MI300A ranks per node, 48 CPUs per rank, all allocatable memory, `map_ldom:0,1,2,3`, `block:block`, `pmix`, `disable_rdzv_get`, and the four retained node exclusions.
+Keep pinned cached image 910, a 35-minute allocation, a 1,200-second child bound and a 600-second GPU identity wait.
+The pinned container and cross-node topology are unavailable inside the agent sandbox and its single-node allocation.
+Slurm will execute outside the sandbox with normal host filesystem access and `--uenv-passthrough=ignore`, using the limited submission environment below.
+Write the tiny checkpoint under `output/component-checkpoint/` in the new run at `/ritom/scratch/cscs/boeschf/apertus-amd/artifacts/experiment-data/runs/chonk-ckpt-metadata-gloo-i910bfcf936d3/<run-id>/`, with private cold rank scratch under `/dev/shm/apertus-amd`.
+At review there were 16 eligible idle `cscs` nodes after exclusions and no other investigation jobs.
+Recheck capacity and the 16-node investigation cap before submission, and restore the one-shot guard after the attempt.
+No cache publication, automatic retry, or full-depth save/restart is included in this approval.
+
+Exact proposed command after separate one-shot approval:
+
+```bash
+cd /ritom/scratch/cscs/boeschf/apertus-amd
+uv run --locked /usr/bin/env -i \
+  HOME=/ritom/scratch/cscs/boeschf/apertus-amd/artifacts/experiment-data/pyxis-home-fnuz.Cjg8lEOV \
+  USER=boeschf LOGNAME=boeschf PATH=/usr/bin:/bin SCRATCH=/ritom/scratch/cscs/boeschf \
+  /ritom/scratch/cscs/boeschf/apertus-amd/.venv/bin/apertus run \
+  experiments/chonk-ckpt-metadata-gloo-i910bfcf936d3 \
+  --checkout /ritom/scratch/cscs/boeschf/megatron/amd-chonk-checkpoint-metadata-gloo \
+  --submit --gpus-per-node 4 --cpus-per-task 48 --cpu-bind map_ldom:0,1,2,3 \
+  --time 00:35:00 --cache-mode cold --exclude nid002450,nid002932,nid002966,nid002968 \
+  --cache-image --reservation cscs
+```
+
+The user approved this exact component-only launch.
+At submission there were 16 eligible idle `cscs` nodes after exclusions and no other investigation jobs.
+Job `766749` was submitted once on `nid002920,nid002922`; the [frozen run](../../artifacts/experiment-data/runs/chonk-ckpt-metadata-gloo-i910bfcf936d3/20261127T153445Z-496175db/) matches the signed source, image, validator and reviewed launch settings.
+The one-shot guard was restored immediately after submission.
+
+###### `766749` outcome: Gloo plan gather returned; local writer setup failed
+
+All eight image-910 ranks started on the reviewed hosts with 48 bound CPUs per rank and private cold caches.
+All eight reached `prepare_write_data` after the observed Gloo `gather_object(local_plan)` returned.
+The MCore writer's `multiprocessing.Manager().Queue()` then failed on every rank when the local `SyncManager` tried to bind its Unix socket.
+The runner set a 79-byte private `TMPDIR`; image 910's Python adds `/pymp-XXXXXXXX/listener-XXXXXXXX`, giving 111 bytes, beyond Linux's 107-byte pathname limit for this socket.
+The rank-side `EOFError` is the consequence of that local server failure, not a Gloo network error.
+The same 79-byte `TMPDIR` was present in `766741`, which failed earlier in the RCCL plan gather and never reached writer setup.
+No rank reached write-receipt gathering, status broadcast, or reload, and the failed component directory contains only `common.pt`.
+Slurm released the allocation after **1:00**; the failed run is retained and is not restartable.
+
+###### Gloo checkpoint writer with shorter private scratch: exact launch review
+
+The only proposed change from `766749` is [the site file](../../config-checkpoint.toml), which moves the job-owned, node-local scratch root from `/dev/shm/apertus-amd` to `/dev/shm/apa`.
+Private rank cache layout, job ownership checks, signed Megatron, validator, image, training-free fixture, time bounds, exclusions, and `GLOO_SOCKET_IFNAME=hsn0` are unchanged.
+The resulting socket path is 103 bytes for the component and 105 bytes with the current job-ID width and double-digit rank/node IDs.
+A local CPU `multiprocessing.Manager` reproduced the original failure and passed queue round-trips at both corrected lengths.
+**221 focused CPU checks passed**; no corrected GPU run has been submitted.
+The component must still pass both save metadata gathers, CPU status, all-rank imports and exact reload before a full-depth save is reviewed.
+
+The new `config-checkpoint.toml` SHA-256 is `d5c97cb0be9a7a9ab4186eb9d569a7e07a7af3c7bae08e4c18d7448b4ec68877`; all other reviewed input hashes above are unchanged.
+The two-node, eight-rank Slurm job still runs outside the sandbox with normal host filesystem access and the same limited submission environment.
+The existing one-node agent allocation cannot run the pinned container across two nodes.
+Write the fixture to the new run's `output/component-checkpoint/` under the same shared run root, without touching the failed output or publishing a cache.
+There were 16 eligible idle `cscs` nodes after exclusions and no other investigation jobs at review; recheck capacity and the 16-node cap before submitting.
+Keep the one-shot guard until fresh approval and restore it immediately after the attempt.
+
+Exact proposed command, not yet authorized:
+
+```bash
+cd /ritom/scratch/cscs/boeschf/apertus-amd
+uv run --locked /usr/bin/env -i \
+  HOME=/ritom/scratch/cscs/boeschf/apertus-amd/artifacts/experiment-data/pyxis-home-fnuz.Cjg8lEOV \
+  USER=boeschf LOGNAME=boeschf PATH=/usr/bin:/bin SCRATCH=/ritom/scratch/cscs/boeschf \
+  /ritom/scratch/cscs/boeschf/apertus-amd/.venv/bin/apertus run \
+  experiments/chonk-ckpt-metadata-gloo-i910bfcf936d3 \
+  --site /ritom/scratch/cscs/boeschf/apertus-amd/config-checkpoint.toml \
+  --checkout /ritom/scratch/cscs/boeschf/megatron/amd-chonk-checkpoint-metadata-gloo \
+  --submit --gpus-per-node 4 --cpus-per-task 48 --cpu-bind map_ldom:0,1,2,3 \
+  --time 00:35:00 --cache-mode cold --exclude nid002450,nid002932,nid002966,nid002968 \
+  --cache-image --reservation cscs
+```
+
+The user approved this exact component-only launch with the shorter scratch root.
+At submission there were 29 eligible idle `cscs` nodes after exclusions and no other investigation jobs.
+Job `766889` was submitted once on `nid002774,nid002776`, and the one-shot guard was restored.
+The [frozen run](../../artifacts/experiment-data/runs/chonk-ckpt-metadata-gloo-i910bfcf936d3/20261127T155533Z-6b2a8f08/) differs from the `766749` resolved inputs only in its run ID and the reviewed `/dev/shm/apa` scratch root.
+
+###### `766889` outcome: eight-rank writer round-trip verified offline
+
+All eight signed fixture processes exited successfully on `nid002774,nid002776`.
+Each verified both save metadata gathers and the CPU status broadcast on Gloo, the unchanged default RCCL backend, and exact BF16 weight, FP32 optimizer moment, rank-local object and iteration reload through the unchanged loader.
+Each rank also verified 172 source imports, and the retained fixture contains eight shards and all three sidecars.
+
+Slurm recorded `FAILED` at **1:01** because the post-run validator required the success marker to occupy a whole line.
+On rank 0 the intact marker interrupted an OFI diagnostic, and the remainder of that diagnostic appears on the next line.
+The [offline review](../../artifacts/experiment-data/runs/chonk-ckpt-metadata-gloo-i910bfcf936d3/20261127T155533Z-6b2a8f08/offline-roundtrip-review.json) admits that exact interleave while still rejecting duplicates or unrecognized prefixes.
+It verified all eight signed receipts against the allocated hosts and recorded hashes of the logs, import receipts and all eleven checkpoint files.
+The original Slurm status, validator output and artifacts remain unchanged.
+**227 focused CPU checks passed**, including the parser regression tests.
+
+This accepts the two-node writer component evidence, not 64-rank metadata scaling, a training checkpoint, or a fresh restart.
+No retry or full-depth job was submitted, and no cache was published.
+The next gate is a separately reviewed and approved 16-node synchronous save using the signed Gloo source and shorter private scratch.
+
+###### Full-layout Gloo checkpoint save: exact launch review
+
+The [guarded recipe](../chonk-native-fnuz-sync-save-gloo-i910bfcf936d3/experiment.toml) matches the frozen `766741` workload and placement.
+Changes are limited to the signed Gloo source, `--ckpt-save-metadata-gloo`, `GLOO_SOCKET_IFNAME=hsn0`, the shorter private scratch root, and save validation.
+Keep the 42-layer workload, batch and optimizer, native FNUZ and P2P, signed FLA backward, image 910, and one verified CK build per node with private rank copies.
+Use streamed synchronous `torch_dist` staging and private cold caches; there is no training offload, cache publication, or change to GPU timeouts.
+
+Require one finite, unskipped update on all 64 ranks followed by one returned synchronous save at iteration 1 with 4,096 consumed samples.
+Require the model chunks, optimizer, scheduler and RNG state receipts, plus both gathers and the one-element CPU status broadcast on the same world-size Gloo group on every rank.
+The save observer checks the existing calls and default RCCL group without adding any collective or GPU wait.
+Require the iteration tracker, complete shard inventory, sidecar hashes and in-bounds metadata extents; actual tensor restoration is a separate test.
+No previous checkpoint is loaded.
+
+Both clean signed checkouts and retained archives were verified against their pinned signer, parent, tree and reviewed bytes.
+The resolved plan was compared to `766741`, and **241 focused CPU checks passed**.
+
+| Reviewed input | SHA-256 |
+|---|---|
+| Guarded `experiment.toml` | `8efadc5f0707267e32645d603513c637fe25f7888f54281d4cac5e7cd5cbe802` |
+| `experiments/validation/chonk_fnuz_oom.py` | `29bdcafac1dce5affe5ab2ae07e615a4101eaf50d368993b0a265fe5d5dfc2c1` |
+| `config-checkpoint.toml` | `d5c97cb0be9a7a9ab4186eb9d569a7e07a7af3c7bae08e4c18d7448b4ec68877` |
+| `766741` frozen `resolved.json` | `d7e2884c98c1b483cc7454a83c8061e590a9a90742ee06578b4d54904fc104e5` |
+| `766889` offline component review | `cdb068424de696c24d944ef16582c2315c338616ddcc887ae4ad034639c24755` |
+| Signed Gloo source archive | `4ed58b1db3fee448092739c8c9863e139ee08a56875904bb2626d2328906d620` |
+| Signed FLA source archive | `a75422312c4846cf0c43e41c28f9ebf3024b8e2e88de9e67fa27a3efc5efed4a` |
+
+Request 16 exclusive x86-64 Beverin `csstaff` / `mi300` nodes on `cscs`, four MI300A ranks per node, 48 CPUs per rank, all allocatable memory, `map_ldom:0,1,2,3`, `block:block`, `pmix`, `disable_rdzv_get`, and the four retained exclusions.
+Keep the 60-minute allocation, 2,700-second rank child bound, and 600-second GPU identity wait.
+The 16-node topology and pinned container cannot run inside the one-node agent sandbox.
+Slurm will run outside the sandbox with normal host filesystem access, `--uenv-passthrough=ignore`, and the limited submission environment below.
+Retain the new checkpoint under `/ritom/scratch/cscs/boeschf/apertus-amd/artifacts/experiment-data/runs/chonk-native-fnuz-sync-save-gloo-i910bfcf936d3/<run-id>/output/checkpoints/`, with private rank caches under `/dev/shm/apa`.
+At review 29 eligible reservation nodes were idle after exclusions, with no other investigation jobs.
+Recheck capacity and the 16-node investigation cap before submission, restore the guard after the one-shot attempt, and report progress about every three minutes and promptly on failure or completion.
+Do not retry, extend deadlines, or submit a restore under this approval.
+
+Exact proposed save-only command, pending explicit approval:
+
+```bash
+cd /ritom/scratch/cscs/boeschf/apertus-amd
+uv run --locked /usr/bin/env -i \
+  HOME=/ritom/scratch/cscs/boeschf/apertus-amd/artifacts/experiment-data/pyxis-home-fnuz.Cjg8lEOV \
+  USER=boeschf LOGNAME=boeschf PATH=/usr/bin:/bin SCRATCH=/ritom/scratch/cscs/boeschf \
+  /ritom/scratch/cscs/boeschf/apertus-amd/.venv/bin/apertus run \
+  experiments/chonk-native-fnuz-sync-save-gloo-i910bfcf936d3 \
+  --site /ritom/scratch/cscs/boeschf/apertus-amd/config-checkpoint.toml \
+  --checkout /ritom/scratch/cscs/boeschf/megatron/amd-chonk-checkpoint-metadata-gloo \
+  --submit --gpus-per-node 4 --cpus-per-task 48 --cpu-bind map_ldom:0,1,2,3 \
+  --time 01:00:00 --cache-mode cold --exclude nid002450,nid002932,nid002966,nid002968 \
+  --cache-image --reservation cscs
+```
+
+The user approved this exact save-only command.
+At submission 16 eligible `cscs` nodes were idle after exclusions, and no other investigation job was active.
+Job `766893` was submitted once and allocated 16 nodes on `cscs`, with none of the four excluded hosts.
+The [frozen run](../../artifacts/experiment-data/runs/chonk-native-fnuz-sync-save-gloo-i910bfcf936d3/20261127T161715Z-f0dcc4d0/) matches the reviewed source, FLA member, validator, topology and training inputs.
+The one-shot guard was restored, and no restore or other job was submitted.
+
+###### `766893` outcome: CK prewarm path guard rejected the reviewed scratch root
+
+All 64 ranks reached the validator, which rejected their CK prewarm inputs before any CK build, training update, or checkpoint.
+The CK guard still required `/dev/shm/apertus-amd`, even though the frozen Gloo recipe and runtime correctly used `/dev/shm/apa` to fit the writer's Unix socket.
+Slurm released the allocation after **28 seconds**; the original run, frozen validator, and diagnostics are retained.
+No checkpoint directory was created, and this run provides no full-layout Gloo or training evidence.
+
+###### Full-layout Gloo save with corrected CK guard: revised launch review
+
+The only correction is in the Apertus validator: admit `/dev/shm/apa` for the pinned Gloo save profile while retaining the original root for legacy runs and the private rank path checks for both.
+No signed source, recipe, site configuration, resource, environment, compiled path, or deadline changed.
+The corrected guard and the checkpoint socket budget check passed offline against paths reconstructed from all 64 frozen rank records; **243 focused CPU checks passed**.
+The revised validator SHA-256 is `d05c98b2cac700425779e18a66aaf3b6b38293c6a5c411735fa3f12cfaa7ab84`.
+The original `766893` resolved inputs have SHA-256 `2dd3d61742abf6f4175b0d6e56d5d14397cc80094d608b0db25d37e77968c270`.
+All other reviewed input hashes and the exact command in the preceding launch review are unchanged.
+At re-review 16 eligible reservation nodes were idle after exclusions, with no other investigation job active.
+The guard remains in place pending fresh explicit approval for one outside-sandbox submission with the revised validator.
+
+The user approved the revised save-only launch.
+At submission 16 eligible `cscs` nodes were idle after exclusions, and no other investigation job was active.
+Job `766896` was submitted once and received the same 16 eligible hosts as `766893`.
+The [frozen run](../../artifacts/experiment-data/runs/chonk-native-fnuz-sync-save-gloo-i910bfcf936d3/20261127T162342Z-34f097e6/) differs from `766893` only in its run ID and validator hash.
+The one-shot guard was restored.
+
+###### `766896` outcome: 64-rank Gloo plan gather passed; save did not finalize
+
+All 16 nodes passed CK prewarm and all 64 ranks completed one finite, unskipped 42-layer update, with gradient norm **2.683377743** and LM loss **12.707306862**.
+All 64 ranks generated checkpoint state and returned from the Gloo plan gather, passing the boundary that failed on RCCL in `766741`.
+No rank entered the write-receipt gather or status broadcast, and no rank returned from the save.
+The synchronous writer has an existing default-group barrier between local writes and metadata finalization.
+The retained output contains 48 finalized shard files totaling **762,142,911,072 bytes**, 12 temporary shard files totaling **2,447,577,819 bytes**, and `common.pt`.
+No distributed metadata or iteration tracker was written, so this output is not restartable.
+
+The unfinished shards correspond to ranks 16–31 on `nid002994,nid002996,nid003000,nid003002`.
+Node telemetry recorded minimum available memory between **0 and 707 MB** on those nodes, and samples stalled during the write phase.
+Rank 23 on `nid002996` exited with SIGKILL before peer teardown began.
+These observations show severe memory pressure, but the retained Slurm and rank logs do not identify the source of SIGKILL or establish that it was an OOM kill.
+Only job `766896` was cancelled at **34:00**, after the rank failure and peer teardown started.
+The failed outputs are retained, and no retry, restart, or cache publication was performed.
+
+###### Node-local checkpoint writer admission: signed handoff
+
+At the last pre-save sample the four unfinished PP1 nodes had **1.0–5.3 GiB** available, versus **19–74 GiB** on the other nodes.
+Their minimum in the first three save minutes was **0–0.67 GiB** available.
+Image 910's MSC local file path writes directly to a temporary POSIX file, syncs it, and renames it; the temporary filename is not evidence of a second full-shard memory buffer.
+The retained telemetry cannot assign the pressure to staging or writeback, and no kernel OOM record is available.
+
+The opt-in `--ckpt-serialize-node-writers` gates only the synchronous streamed writer's local payload write.
+Each node takes a single slot via a job-local lock inode shared by its rank scratch directories, with a bounded acquisition wait and release on failure or process exit.
+The gate ends before the existing default-group save barrier and does not cover plan creation, save-side process-manager setup, Gloo metadata, or loading.
+The existing checkpoint format, tensors, training memory policy and defaults are unchanged.
+
+The signed fixture will compare four concurrent writers against a one-writer cap on two four-rank nodes.
+Each rank writes eight BF16 and eight FP32 items at `3584 × 8960`, about **1.44 GiB payload per rank per arm**, plus object and iteration state.
+It holds image, streamed staging and MSC constant, verifies Gloo save stages and exact reload, and records local write intervals, serialization, `fsync`, process memory, node memory, and memory pressure.
+The [A/B evidence checker](../validation/checkpoint_writer_slots.py) requires actual four-way overlap in the control and a measured cap of one on both nodes.
+The fixture compares incremental writer pressure without starving the nodes with synthetic ballast, so it cannot establish full PP1 headroom by itself.
+If the savings are insufficient, the next candidate is byte-bounded checkpoint staging, not a training allocator flush.
+
+Worktree: `/ritom/scratch/cscs/boeschf/megatron/amd-chonk-checkpoint-writer-slots`.
+Branch: `experiment/amd-chonk-checkpoint-writer-slots`.
+Sole parent: `3dc64dcdc88860f3ca6bd160e526dd38abc7a561`.
+Expected tree: `f0ce4362ea23ea8d7e7eb1f8d529c2493bab816e`.
+Suggested signed subject: `Serialize streamed checkpoint writers per node`.
+
+| Reviewed path | Git blob |
+|---|---|
+| `megatron/core/dist_checkpointing/strategies/filesystem_async.py` | `f4b8f44be762a4c0091e52361bcb33e1b49816a7` |
+| `megatron/core/dist_checkpointing/strategies/torch.py` | `78941e6720f8dcc0c6057c2789cbc4e6332cef21` |
+| `megatron/core/dist_checkpointing/strategies/writer_slot.py` | `fd80e66850a3921395bd39ba038f4adebf9522e0` |
+| `megatron/training/arguments.py` | `2843fedce06536b3f4d5d947887a682b4b3d5323` |
+| `megatron/training/checkpointing.py` | `82307f8e75d7e3a93da9ccbc681e74a223efb47c` |
+| `tests/test_utils/python_scripts/qualify_checkpoint_writer_slots.py` | `d5dfc246e2b8a897112146345863570aaaca8caa` |
+
+**252 focused CPU checks passed**, including AST/compile-only checks of the unsigned Megatron source and CPU checks of the A/B evidence gate.
+After user signing, verify the signature, parent, tree, six blobs and archive, then run a local multiprocess lock test from the clean signed source before reviewing an exact two-node command.
+No dirty Megatron source was executed and no job was submitted.
+
+###### Signed checkpoint writer A/B: exact launch review
+
+Verified clean user-signed commit `443167846c185f1b277866b925976f594c089198` against the pinned signer, sole parent, proposed tree and all six reviewed blobs.
+The retained archive matches those blobs and all other regular-file manifest entries match the signed parent.
+The signed CPU helper admitted only one of four competing processes and released the slot after normal return, a writer exception, and SIGKILL.
+The CPU test also verified bounded acquisition, stable lock inode and lock-symlink rejection.
+**254 focused CPU checks passed**; the signed component has not run on GPU.
+
+The [guarded component](../chonk-ckpt-writer-slots-i910bfcf936d3/experiment.toml) compares four concurrent writers with one per node, keeping MSC, the native synchronous writer, Gloo metadata, and the loader fixed.
+It requires both checkpoints, exact all-rank reload, source-import receipts, four-way control overlap and a measured treatment cap of one on each host.
+It retains write phase and memory telemetry and about **23 GiB of synthetic tensor payload** across both arms.
+There is no model training, FLA override, artificial memory starvation, or full-layout headroom verdict.
+
+| Reviewed input | SHA-256 |
+|---|---|
+| Signed `source.tar` | `47b2832a9368342fb779d32b747b6718b0f16b3528be4bb3cef0555a94a69094` |
+| Signed `manifest.json` | `2bc9af4d411122e8de810c85a1495985576ddf96a3d1071e4542e50596828b2f` |
+| Guarded experiment declaration | `9fbd58ce1115b14a623a36c2f640fd9cedaf210439e35a18910f7323f3e0a301` |
+| `experiments/validation/checkpoint_writer_slots.py` | `66ad826fd2f9ab1606f3753f973407f85d0fa8f2dca3f5a90eb124834fbc88ca` |
+| `config-checkpoint.toml` | `d5c97cb0be9a7a9ab4186eb9d569a7e07a7af3c7bae08e4c18d7448b4ec68877` |
+
+Request two exclusive x86-64 Beverin `csstaff` / `mi300` nodes on `cscs`, four MI300A ranks per node, 48 CPUs per rank, all allocatable memory, and 35 minutes.
+Use cached image 910, `GLOO_SOCKET_IFNAME=hsn0`, private cold caches under `/dev/shm/apa`, the four retained exclusions, a 1,200-second child bound and 600-second GPU identity wait.
+The one-node agent allocation cannot provide the required cross-node component.
+Slurm will run outside the agent sandbox with normal host filesystem access and `--uenv-passthrough=ignore`, with the limited submission environment below.
+The new run will retain both checkpoints and the telemetry under `/ritom/scratch/cscs/boeschf/apertus-amd/artifacts/experiment-data/runs/chonk-ckpt-writer-slots-i910bfcf936d3/<run-id>/output/writer-ab/`.
+At review there were 29 idle eligible reservation nodes after exclusions and no investigation job active.
+Recheck capacity and the 16-node investigation cap before submitting, restore the guard after the one-shot attempt, and do not retry, publish caches, or submit a full layout under this approval.
+
+Exact proposed command, pending separate approval:
+
+```bash
+cd /ritom/scratch/cscs/boeschf/apertus-amd
+uv run --locked /usr/bin/env -i \
+  HOME=/ritom/scratch/cscs/boeschf/apertus-amd/artifacts/experiment-data/pyxis-home-fnuz.Cjg8lEOV \
+  USER=boeschf LOGNAME=boeschf PATH=/usr/bin:/bin SCRATCH=/ritom/scratch/cscs/boeschf \
+  /ritom/scratch/cscs/boeschf/apertus-amd/.venv/bin/apertus run \
+  experiments/chonk-ckpt-writer-slots-i910bfcf936d3 \
+  --site /ritom/scratch/cscs/boeschf/apertus-amd/config-checkpoint.toml \
+  --checkout /ritom/scratch/cscs/boeschf/megatron/amd-chonk-checkpoint-writer-slots \
+  --submit --gpus-per-node 4 --cpus-per-task 48 --cpu-bind map_ldom:0,1,2,3 \
+  --time 00:35:00 --cache-mode cold --exclude nid002450,nid002932,nid002966,nid002968 \
+  --cache-image --reservation cscs
+```
+
+The user approved this exact two-node A/B launch.
+At submission there were 29 eligible idle `cscs` nodes after exclusions and no other investigation job was active.
+Job `769352` was submitted once on `nid002774,nid002776`, and the one-shot guard was restored.
+The [frozen run](../../artifacts/experiment-data/runs/chonk-ckpt-writer-slots-i910bfcf936d3/20261130T085050Z-7e8b3a0f/) matches the reviewed source, image, validator and launch settings.
+
+###### `769352` outcome: optional kernel telemetry stopped the fixture before writing
+
+Both nodes started the signed fixture, but all eight ranks failed in the initial memory snapshot when `/proc/pressure/memory` was absent.
+The run ended after **45 seconds** before checkpoint planning or shard writing; only the control directory and empty rank event files were created.
+Neither writer concurrency nor GPU round-trip parity was tested.
+The run and its frozen inputs were retained, the guard remains restored, and no retry was submitted.
+
+The telemetry-only correction reports PSI as unavailable on `FileNotFoundError` or `PermissionError` while still requiring `/proc/meminfo`, process memory, write lifecycle and exact reload.
+It changes only `tests/test_utils/python_scripts/qualify_checkpoint_writer_slots.py`; the signed writer, lock, training path and loader are unchanged.
+The unsigned revision was checked by compilation and AST comparison, not executed; **255 focused CPU checks passed**.
+
+Worktree: `/ritom/scratch/cscs/boeschf/megatron/amd-chonk-checkpoint-writer-slots-telemetry`.
+Branch: `experiment/amd-chonk-checkpoint-writer-slots-telemetry`.
+Sole parent: `443167846c185f1b277866b925976f594c089198`.
+Expected tree: `18bd61c7951c957f94280ab48be9f89623265aeb`.
+Expected fixture blob: `9a76162a3eeafc4d4d6c2a29bc16a8e5dbecfe3b`.
+Suggested signed subject: `Make writer A/B pressure-stall telemetry optional`.
+After signing, verify the exact revision and archive and check the optional telemetry path on CPU before presenting a separate two-node launch for approval.
+
+###### Signed writer A/B with optional PSI: exact launch review
+
+Verified the clean user-signed `58e2a1b5105a23ff5ab74acfc5bf446045fdfe64` against the pinned signer, sole parent, tree and reviewed fixture blob.
+The retained archive and manifest differ from the parent only at that fixture.
+The signed CPU telemetry checks passed with missing, unreadable and available PSI, and the live snapshot retained the required node and process memory counters without PSI.
+**255 focused CPU checks passed**; the revised fixture has not run on GPU.
+
+The [guarded recipe](../chonk-ckpt-writer-slots-telemetry-i910bfcf936d3/experiment.toml) matches `769352` except for the signed fixture pin, validator pin and fresh experiment output.
+Keep two exclusive Beverin `csstaff` / `mi300` nodes on `cscs`, four MI300A ranks per node, 48 CPUs per rank, all allocatable memory, image 910 and 35 minutes.
+Keep `hsn0`, the four exclusions, private cold caches under `/dev/shm/apa`, the 1,200-second child limit and 600-second GPU identity wait.
+The existing agent allocation has only one node; Slurm will run the component outside the agent sandbox with normal host filesystem access, `--uenv-passthrough=ignore`, and the limited environment below.
+Write both checkpoints and telemetry under `/ritom/scratch/cscs/boeschf/apertus-amd/artifacts/experiment-data/runs/chonk-ckpt-writer-slots-telemetry-i910bfcf936d3/<run-id>/output/writer-ab/`, about 23 GiB of synthetic payload.
+The run must establish exact all-rank reload and measured four-versus-one local writer overlap, not full-layout memory headroom.
+At review there were 29 eligible idle reservation nodes after exclusions and no other investigation jobs.
+Recheck capacity and the 16-node cap before submitting, reinstate the one-shot guard after the attempt, and do not retry or submit any full-layout job under this approval.
+
+| Reviewed input | SHA-256 |
+|---|---|
+| Signed `source.tar` | `2d832f5feb36f9903ea40d54af7b24f79a947dea46a38e1ddc504d8c4baca61a` |
+| Signed `manifest.json` | `075ec12c7bbdf7d78cd539b78c354d916c344963c52aea61eec6521a28630955` |
+| Guarded experiment declaration | `63b84b6e00fb853b8a782fe01f5f2cee5f08f5fb7e472a770e85882430a06a77` |
+| `experiments/validation/checkpoint_writer_slots.py` | `b5da0a180b10b50008d34b1db92bd755740586ba8bfda1933a041c67b40e1452` |
+| `config-checkpoint.toml` | `d5c97cb0be9a7a9ab4186eb9d569a7e07a7af3c7bae08e4c18d7448b4ec68877` |
+
+Exact proposed command, pending separate approval:
+
+```bash
+cd /ritom/scratch/cscs/boeschf/apertus-amd
+uv run --locked /usr/bin/env -i \
+  HOME=/ritom/scratch/cscs/boeschf/apertus-amd/artifacts/experiment-data/pyxis-home-fnuz.Cjg8lEOV \
+  USER=boeschf LOGNAME=boeschf PATH=/usr/bin:/bin SCRATCH=/ritom/scratch/cscs/boeschf \
+  /ritom/scratch/cscs/boeschf/apertus-amd/.venv/bin/apertus run \
+  experiments/chonk-ckpt-writer-slots-telemetry-i910bfcf936d3 \
+  --site /ritom/scratch/cscs/boeschf/apertus-amd/config-checkpoint.toml \
+  --checkout /ritom/scratch/cscs/boeschf/megatron/amd-chonk-checkpoint-writer-slots-telemetry \
+  --submit --gpus-per-node 4 --cpus-per-task 48 --cpu-bind map_ldom:0,1,2,3 \
+  --time 00:35:00 --cache-mode cold --exclude nid002450,nid002932,nid002966,nid002968 \
+  --cache-image --reservation cscs
+```
+
+The user approved this exact component-only launch.
+At submission there were 29 eligible idle `cscs` nodes after exclusions and no other investigation job was active.
+Job `769395` was submitted once on `nid002774,nid002776`, and the one-shot guard was restored.
+The [frozen run](../../artifacts/experiment-data/runs/chonk-ckpt-writer-slots-telemetry-i910bfcf936d3/20261130T090407Z-85f812d8/) matches the reviewed source, image, validator and resources.
+
+###### `769395` outcome: fixture observers hid native writer signatures
+
+All eight ranks recorded PSI as unavailable and reached the control arm's local writer.
+The fixture's `_write_item` observer hid the native signature, so the writer omitted the required `serialization_format` argument from image 910's PyTorch API.
+The other observer likewise hid the signature used to select the MSC write path, so this attempt did not exercise the intended I/O configuration.
+Every control shard was empty, and the later metadata error was secondary to the local write error.
+Slurm returned `FAILED` after **1:00** and the allocation cleared.
+The one-writer arm was not reached, and no checkpoint, memory comparison, or reload was qualified.
+The failed output was retained and no retry was submitted.
+
+The fixture-only correction preserves both native signatures with `functools.wraps`.
+The writer, lock, training integration, loader and validation gates are unchanged.
+**256 focused CPU checks passed**, including the compile/AST regression test for both signature probes.
+No unsigned source was executed.
+
+Worktree: `/ritom/scratch/cscs/boeschf/megatron/amd-chonk-checkpoint-writer-slots-observers`.
+Branch: `experiment/amd-chonk-checkpoint-writer-slots-observers`.
+Sole parent: `58e2a1b5105a23ff5ab74acfc5bf446045fdfe64`.
+Expected tree: `47d45cb33e1cf6d550c3a998ceeb47340488146f`.
+Expected `tests/test_utils/python_scripts/qualify_checkpoint_writer_slots.py` blob: `5ab35fe35d20cdb4466b6aa71d78db6cb74d9213`.
+Suggested signed subject: `Preserve native writer signatures in checkpoint A/B`.
+After user signing, verify the exact revision and archive and check both native signature probes on CPU before presenting a separately approved two-node launch.
+
+###### Signed writer A/B with transparent observers: exact launch review
+
+Verified clean user-signed `201823ff6fe02791f909231dd0bb3d8cf9d0bf75` against the pinned signer, sole parent, tree, and reviewed fixture blob.
+The retained source manifest differs from the parent only at that fixture.
+The signed observers passed a CPU test with stand-in write bodies carrying the exact image-910 PyTorch and signed MCore writer signatures.
+The test verified that both `serialization_format` and `use_msc` reach their targets.
+**256 focused CPU checks passed**; this revision has not run on GPU.
+
+The [guarded recipe](../chonk-ckpt-writer-slots-observers-i910bfcf936d3/experiment.toml) matches `769395` except for the signed fixture, validator pin, and fresh experiment output.
+Request two exclusive x86-64 Beverin `csstaff` / `mi300` nodes on `cscs`, four MI300A ranks per node, 48 CPUs per rank, all allocatable memory, and 35 minutes.
+Keep cached image 910, Gloo on `hsn0`, the four exclusions, private cold caches under `/dev/shm/apa`, a 1,200-second child bound, and a 600-second GPU identity wait.
+The one-node agent allocation cannot provide this cross-node component.
+Slurm will execute outside the sandbox with normal host filesystem access, `--uenv-passthrough=ignore`, and the limited submission environment below.
+Retain about 23 GiB of synthetic payload and the A/B telemetry under `/ritom/scratch/cscs/boeschf/apertus-amd/artifacts/experiment-data/runs/chonk-ckpt-writer-slots-observers-i910bfcf936d3/<run-id>/output/writer-ab/`.
+Require measured four-versus-one local write overlap and exact all-rank reload, not a full-layout memory verdict.
+At review there were 16 idle eligible reservation nodes after exclusions, and no investigation job was active.
+Recheck capacity and the 16-node cap before submitting, restore the guard after the attempt, and do not retry or submit a full-layout job under this approval.
+
+| Reviewed input | SHA-256 |
+|---|---|
+| Signed `source.tar` | `7d30338ce98cfc1f35a10f4d5c53d47f54dade0adf1d948a6569226531527f17` |
+| Signed `manifest.json` | `bc66a8f662493d31d37049e4fb9ceb20af58346d4cc1ec24c76ba6857675884f` |
+| Guarded experiment declaration | `047d05177c382d00277df45a5a0d59032fda355bf0676bb78449832a24c44cd7` |
+| `experiments/validation/checkpoint_writer_slots.py` | `e1a62c4644b29031b6e660305a76ce06fd05f971156f1e0a68c064af024e7f03` |
+| `config-checkpoint.toml` | `d5c97cb0be9a7a9ab4186eb9d569a7e07a7af3c7bae08e4c18d7448b4ec68877` |
+
+Exact proposed command, pending separate approval:
+
+```bash
+cd /ritom/scratch/cscs/boeschf/apertus-amd
+uv run --locked /usr/bin/env -i \
+  HOME=/ritom/scratch/cscs/boeschf/apertus-amd/artifacts/experiment-data/pyxis-home-fnuz.Cjg8lEOV \
+  USER=boeschf LOGNAME=boeschf PATH=/usr/bin:/bin SCRATCH=/ritom/scratch/cscs/boeschf \
+  /ritom/scratch/cscs/boeschf/apertus-amd/.venv/bin/apertus run \
+  experiments/chonk-ckpt-writer-slots-observers-i910bfcf936d3 \
+  --site /ritom/scratch/cscs/boeschf/apertus-amd/config-checkpoint.toml \
+  --checkout /ritom/scratch/cscs/boeschf/megatron/amd-chonk-checkpoint-writer-slots-observers \
+  --submit --gpus-per-node 4 --cpus-per-task 48 --cpu-bind map_ldom:0,1,2,3 \
+  --time 00:35:00 --cache-mode cold --exclude nid002450,nid002932,nid002966,nid002968 \
+  --cache-image --reservation cscs
+```
+
+The user approved this exact component-only launch.
+At submission there were 16 eligible idle `cscs` nodes after exclusions and no other investigation job was active.
+Job `769428` was submitted once on `nid002774,nid002776`, and the one-shot guard was restored.
+The [frozen run](../../artifacts/experiment-data/runs/chonk-ckpt-writer-slots-observers-i910bfcf936d3/20261130T091250Z-f4f9a28d/) matches the reviewed source, image, validator and resources.
+
+###### `769428` outcome: one-writer cap and exact reload passed
+
+Slurm and the validator passed after **1:22**.
+Both arms produced eight `torch_dist` shards and all three sidecars, with about **12.33 GB per arm**.
+All eight ranks verified exact BF16, FP32, rank-object and iteration reload, both Gloo metadata gathers and CPU status, an unchanged default RCCL group, and signed source imports.
+Measured peak writer overlap was **four versus one** on each node.
+
+| Node | Save-window `MemAvailable` drop from arm entry, four → one | Peak `Dirty + Writeback`, four → one |
+|---|---:|---:|
+| `nid002774` | 3.96–3.97 → 0.13–0.14 GiB | 3.23 → 0.26 GiB |
+| `nid002776` | 3.94–3.95 → 0.13 GiB | 3.39 → 0.26 GiB |
+
+The memory drop uses the range of per-rank save-entry observations and the node minimum from the first save entry through the last save return.
+The four-writer arm ran first, and the one-writer arm started with about **4.4–5.1 GiB less available memory**, so its absolute minimum was not higher.
+Measured save spans were about **19.77 s** and **10.48 s**, respectively; the fixed ordering and single repeat do not establish a save-speed improvement.
+PSI was unavailable, as permitted by the fixture.
+The [validator output and raw telemetry](../../artifacts/experiment-data/runs/chonk-ckpt-writer-slots-observers-i910bfcf936d3/20261130T091250Z-f4f9a28d/output/) are retained without modification.
+
+This qualifies the writer cap and exact component reload, and supports reduced incremental node memory pressure for this fixture.
+It does not establish PP1 save headroom: the component began with **446–451 GiB** available, whereas the failed full layout entered save with **1.0–5.3 GiB** available on PP1.
+Before a full-layout retry, assess the headroom needed by writer setup, the largest staged items and filesystem writeback against the retained PP1 measurements.
+No full-layout retry, training restore or cache publication was performed.
+
+###### Synchronous in-process writer results: signed handoff
+
+In the retained `766896` telemetry, the tightest PP1 node went from **0.96 GiB** available just before the save to **0.24–0.26 GiB** before its plan gather returned.
+Replacing the writer queue cannot recover that earlier memory; it targets the additional process overhead after planning.
+
+The opt-in `--ckpt-sync-local-results` requires `--ckpt-save-metadata-gloo`, which already restricts the path to synchronous streamed `torch_dist`.
+Only that opted-in path gives each writing rank a fresh Python `queue.Queue` for write receipts or errors.
+The synchronous writer puts its result before returning to the existing RCCL barrier; its finalizer reads the result in the same rank process after the barrier.
+The default and asynchronous saves retain the existing multiprocessing queue.
+The one-writer cap, streamed tensor copies, MSC, `fsync`, Gloo metadata, checkpoint format, and loader are unchanged.
+
+The candidate adds a `--compare-local-results` component mode to the signed writer fixture.
+Both arms use one writer per node and must reload exactly; the local queue arm runs first so it does not inherit the control's process-global manager.
+The fixture records writer setup time, node/process memory, and new direct-child RSS when visible; RSS is not unique memory.
+A separate tiny injected rank-zero write failure must reach all ranks through the native error path and must not leave distributed metadata or an iteration tracker.
+The original component mode and its existing fixture-only safety check are unchanged.
+
+The full-layout [validator](../validation/chonk_fnuz_oom.py) gains measurement-only snapshots at save entry, state generation entry/return, plan-gather return, and writer setup entry/return.
+It reports the largest logical checkpoint tensor and largest backing storage per rank without copying or retaining tensors, and does not use memory values to gate the save.
+**No full-layout memory floors, memory-dependent aborts, added collectives, or deadlines are introduced.**
+The previous runs' frozen validators are unchanged; a future full-layout recipe requires an exact signed source pin and separate launch review.
+
+Worktree: `/ritom/scratch/cscs/boeschf/megatron/amd-chonk-checkpoint-local-results`.
+Branch: `experiment/amd-chonk-checkpoint-local-results`.
+Sole parent: `201823ff6fe02791f909231dd0bb3d8cf9d0bf75`.
+Expected tree: `6770c4312bc15690b8c79206c6044092ca3ac905`.
+Suggested signed subject: `Keep synchronous checkpoint writer results in process`.
+
+| Reviewed path | Git blob |
+|---|---|
+| `megatron/core/dist_checkpointing/strategies/filesystem_async.py` | `57c701173f46362e49a85b204dece0697cc2f15c` |
+| `megatron/core/dist_checkpointing/strategies/torch.py` | `8654968a86a98f70e82d78f601cce6eb7fd7fe58` |
+| `megatron/training/arguments.py` | `33c36f1347196e4f54727021c7e6b0dbd1313edc` |
+| `megatron/training/checkpointing.py` | `001f547350c2be871fcafa2b0d7566063c07bf76` |
+| `tests/test_utils/python_scripts/qualify_checkpoint_writer_slots.py` | `d707ccd020007a5669f9521091668e373704e45c` |
+
+**265 focused CPU checks passed**, including source-only checks of the unsigned candidate and runtime checks of the Apertus diagnostics and evidence gate.
+After signing, verify the five blobs and retained archive, test the signed local queue on CPU, then present the exact two-node component for approval.
+No unsigned Megatron source was executed and no Slurm job was submitted.
+
+###### Signed synchronous result queue A/B: exact launch review
+
+Verified clean user-signed `88028be8e535c4e03108cf700b31c3b9a71a4758` against the pinned signer, sole parent, expected tree and all five reviewed blobs.
+The retained archive matches those blobs and all other regular-file manifest entries match the signed parent.
+CPU tests of the signed writer methods with stand-ins verified fresh in-process queues, unchanged legacy queue selection, no queue for empty ranks, receipt retrieval, and error handling for failed or incomplete writes.
+**266 focused CPU checks passed**; the new queue path has not run on GPU.
+
+The [guarded component](../chonk-ckpt-local-results-i910bfcf936d3/experiment.toml) compares an in-process results queue with the multiprocessing manager while keeping the one-writer cap enabled in both arms.
+Require exact all-rank reload, Gloo metadata and an unchanged default RCCL group, plus all-rank propagation of the injected write failure without a completed checkpoint.
+Retain writer setup time, memory counters and visible helper-process RSS; helper RSS is not unique memory.
+The component does not train the model or establish full-layout memory headroom.
+No full-layout memory gate is proposed.
+
+| Reviewed input | SHA-256 |
+|---|---|
+| Signed `source.tar` | `b2e62063d0cc0b124a66208373d435b11bfb30b4f2fb8fb9998dd47af20b014c` |
+| Signed `manifest.json` | `71d3b356ad79812067d969cd9ca78ebee56fd3b63167f4e985eddd8b03025cfc` |
+| Guarded experiment declaration | `f8b3905800a3e84809274a0bc3f83cc0eedd3c93956c13b4414c2e4a7d44aa31` |
+| `experiments/validation/checkpoint_writer_slots.py` | `30959b378d779dce9db963baf4122cd88228d5f7e8c0bdc140f25b1675b310f9` |
+| `config-checkpoint.toml` | `d5c97cb0be9a7a9ab4186eb9d569a7e07a7af3c7bae08e4c18d7448b4ec68877` |
+
+Request two exclusive x86-64 Beverin `csstaff` / `mi300` nodes on `cscs`, four MI300A ranks per node, 48 CPUs per rank, all allocatable memory, and 35 minutes.
+Keep cached image 910, `hsn0`, the four retained exclusions, private cold caches under `/dev/shm/apa`, a 1,200-second child bound, and a 600-second GPU identity wait.
+The one-node agent allocation cannot provide this cross-node component.
+Slurm will run outside the agent sandbox with normal host filesystem access, `--uenv-passthrough=ignore`, and the limited environment below.
+Retain about 23 GiB of synthetic tensor payload and telemetry under `/ritom/scratch/cscs/boeschf/apertus-amd/artifacts/experiment-data/runs/chonk-ckpt-local-results-i910bfcf936d3/<run-id>/output/writer-ab/`.
+At review there were 13 eligible idle reservation nodes after exclusions and no investigation job active.
+Recheck capacity and the 16-node investigation cap, and restore the guard after the one-shot attempt.
+No retry, cache publication, or full-layout job is included.
+
+Exact proposed command, pending separate approval:
+
+```bash
+cd /ritom/scratch/cscs/boeschf/apertus-amd
+uv run --locked /usr/bin/env -i \
+  HOME=/ritom/scratch/cscs/boeschf/apertus-amd/artifacts/experiment-data/pyxis-home-fnuz.Cjg8lEOV \
+  USER=boeschf LOGNAME=boeschf PATH=/usr/bin:/bin SCRATCH=/ritom/scratch/cscs/boeschf \
+  /ritom/scratch/cscs/boeschf/apertus-amd/.venv/bin/apertus run \
+  experiments/chonk-ckpt-local-results-i910bfcf936d3 \
+  --site /ritom/scratch/cscs/boeschf/apertus-amd/config-checkpoint.toml \
+  --checkout /ritom/scratch/cscs/boeschf/megatron/amd-chonk-checkpoint-local-results \
+  --submit --gpus-per-node 4 --cpus-per-task 48 --cpu-bind map_ldom:0,1,2,3 \
+  --time 00:35:00 --cache-mode cold --exclude nid002450,nid002932,nid002966,nid002968 \
+  --cache-image --reservation cscs
+```
+
+The user approved this exact component-only launch.
+At submission 13 eligible `cscs` nodes were idle after exclusions, with no other investigation job active.
+Job `769454` was submitted once on `nid002920,nid002922`, and the one-shot guard was restored.
+The [frozen run](../../artifacts/experiment-data/runs/chonk-ckpt-local-results-i910bfcf936d3/20261130T095413Z-d2e81ebf/) matches the reviewed source, validator and launch settings.
+
+###### `769454` outcome: local queue passed and removed manager setup overhead
+
+Slurm and the component validator passed after **1:25**.
+Both arms kept one writer per node, produced eight shards and all sidecars, and reloaded exactly on all eight ranks.
+Both save metadata gathers and the CPU status used Gloo without replacing the default RCCL group.
+The injected rank-zero write failure reached all eight ranks and left seven partial-output shards but no distributed metadata, config sidecar, or iteration tracker.
+
+| Node | Setup-window `MemAvailable` drop, manager → local queue | Rank setup time, manager → local queue |
+|---|---:|---:|
+| `nid002920` | 2,789 → 39 MiB | 12.44–12.84 s → 0.7–1.7 ms |
+| `nid002922` | 2,785 → 0 MiB | 12.51–12.79 s → 0.7–1.7 ms |
+
+Each drop compares the first observed writer-setup entry to the lowest sample through the last observed setup return on that node.
+The local arm ran first to avoid inheriting the persistent manager.
+The manager arm started two direct child processes per rank, including a manager with about 1.32–1.33 GiB RSS; the local arm started none.
+Child RSS includes shared pages and must not be summed as unique node memory.
+The [raw receipts and validation](../../artifacts/experiment-data/runs/chonk-ckpt-local-results-i910bfcf936d3/20261130T095413Z-d2e81ebf/output/) are retained.
+
+The component qualifies the queue and native failure path on eight ranks and measures an approximately **2.7 GiB per-node setup-window difference** under fixture conditions.
+It does not establish full-layout PP1 headroom or address memory used before writer setup.
+Any later full-layout save requires separate approval and will observe memory without adding memory gates.
+No full-layout job, restore, or cache publication was performed.
+
+###### Full-layout serialized local-results save: exact launch review
+
+The [guarded recipe](../chonk-native-fnuz-sync-save-local-results-i910bfcf936d3/experiment.toml) matches the frozen `766896` 42-layer workload, topology, environment and time bounds.
+Use user-signed Megatron `88028be8e535c4e03108cf700b31c3b9a71a4758`, signed FLA `6c70d55a71e7fb4fca7de990015f6a3046193762`, pinned image 910, private cold caches and the verified per-node CK handoff.
+The two checkpoint-only argument additions are `--ckpt-serialize-node-writers` and `--ckpt-sync-local-results`, which passed the component tests.
+Keep Gloo save metadata and the existing default-group save barrier, streamed staging, synchronous `torch_dist`, and the native training path.
+No prior checkpoint will be loaded, and there is no training offload or cache publication.
+
+Require one finite, unskipped update and an iteration-one save that returns on all 64 ranks.
+Verify state, metadata collectives, in-process queue and local lock configuration, tracker, shard inventory, and in-bounds distributed metadata extents.
+Save-boundary observations report memory and largest logical item and backing storage; **no measurement is used as a memory gate, and no extra collective or GPU wait is added**.
+This is not a restart or throughput run.
+
+Verified both clean signed source checkouts and retained archives, the `769454` component result, the frozen workload comparison, and CK/scratch path checks for all 64 ranks.
+**272 focused CPU checks passed.**
+
+| Reviewed input | SHA-256 |
+|---|---|
+| Guarded experiment declaration | `11c0f65c8bc2e75134cb4ccfaf1ac8c5d1b6778a992d22a16a9fe3d441292bd4` |
+| `experiments/validation/chonk_fnuz_oom.py` | `90324730d9a49bfa00040844d48b5fe86c38a9bde98f3cae1d073f33e7da10ed` |
+| `config-checkpoint.toml` | `d5c97cb0be9a7a9ab4186eb9d569a7e07a7af3c7bae08e4c18d7448b4ec68877` |
+| Signed Megatron `source.tar` | `b2e62063d0cc0b124a66208373d435b11bfb30b4f2fb8fb9998dd47af20b014c` |
+| Signed Megatron `manifest.json` | `71d3b356ad79812067d969cd9ca78ebee56fd3b63167f4e985eddd8b03025cfc` |
+| Signed FLA `source.tar` | `a75422312c4846cf0c43e41c28f9ebf3024b8e2e88de9e67fa27a3efc5efed4a` |
+| Signed FLA `manifest.json` | `6c383647a70e2c6f0b0fc13f14cd5e0ef6e95ca6d3b34d3e7ecdfdf7e1ba6c1b` |
+| `766896` frozen `resolved.json` | `adbfd09f2fd71c689168f4f1bb3287b3ee24637b0d0b2128b4a8fb96cac66cec` |
+| `769454` component `checks.json` | `4cab62578eccc9a40c775a0c58a2514b7c605dcfd303ebdd7f8e4a2125c2e976` |
+
+Request 16 exclusive x86-64 Beverin `csstaff` / `mi300` nodes on `cscs`, four MI300A ranks per node, 48 CPUs per rank, all allocatable memory, and 60 minutes.
+Keep the four exclusions, `hsn0`, `map_ldom:0,1,2,3`, `block:block`, `pmix`, `disable_rdzv_get`, a 2,700-second child bound, and a 600-second GPU identity wait.
+The 16-node topology cannot run in the single-node agent allocation.
+Slurm will execute outside the agent sandbox with normal host filesystem access, `--uenv-passthrough=ignore`, and the limited submission environment below.
+Write the save beneath `/ritom/scratch/cscs/boeschf/apertus-amd/artifacts/experiment-data/runs/chonk-native-fnuz-sync-save-local-results-i910bfcf936d3/<run-id>/output/checkpoints/`, with private scratch at `/dev/shm/apa`.
+At review there were 29 eligible idle `cscs` nodes and no investigation job active; recheck capacity and the 16-node cap before submitting.
+Restore the one-shot guard after the attempt and report about every three minutes, with prompt terminal or failure reporting.
+Do not retry, extend deadlines, or launch a restore under this approval.
+
+Exact proposed command, pending approval:
+
+```bash
+cd /ritom/scratch/cscs/boeschf/apertus-amd
+uv run --locked /usr/bin/env -i \
+  HOME=/ritom/scratch/cscs/boeschf/apertus-amd/artifacts/experiment-data/pyxis-home-fnuz.Cjg8lEOV \
+  USER=boeschf LOGNAME=boeschf PATH=/usr/bin:/bin SCRATCH=/ritom/scratch/cscs/boeschf \
+  /ritom/scratch/cscs/boeschf/apertus-amd/.venv/bin/apertus run \
+  experiments/chonk-native-fnuz-sync-save-local-results-i910bfcf936d3 \
+  --site /ritom/scratch/cscs/boeschf/apertus-amd/config-checkpoint.toml \
+  --checkout /ritom/scratch/cscs/boeschf/megatron/amd-chonk-checkpoint-local-results \
+  --submit --gpus-per-node 4 --cpus-per-task 48 --cpu-bind map_ldom:0,1,2,3 \
+  --time 01:00:00 --cache-mode cold --exclude nid002450,nid002932,nid002966,nid002968 \
+  --cache-image --reservation cscs
+```
+
+The user approved this exact save-only launch.
+At submission, 29 eligible `cscs` nodes were idle after exclusions and no other investigation job was active.
+Job `769488` was submitted once on 16 eligible `cscs` nodes and the one-shot guard was restored.
+The [frozen run](../../artifacts/experiment-data/runs/chonk-native-fnuz-sync-save-local-results-i910bfcf936d3/20261130T101641Z-22a30940/) matches the reviewed Megatron, FLA, validator, workload and topology.
+
 #### Reduced 24-layer dense-head probe: launch review
 
 The user requested a reduced-depth run before investigating the full-layout stall.

@@ -17,11 +17,11 @@ ROOT = Path(__file__).resolve().parents[1]
 V = runpy.run_path(ROOT / "experiments/validation/chonk_fnuz_oom.py")
 
 
-def planned(name="post-combine"):
+def planned(name="post-combine", *, site="config.toml", exclude="nid002450"):
     return plan(ROOT / f"experiments/chonk-native-fnuz-{name}-i910bfcf936d3",
-                site=ROOT / "config.toml", submit=True, gpus_per_node=4, cpus_per_task=48,
+                site=ROOT / site, submit=True, gpus_per_node=4, cpus_per_task=48,
                 cpu_bind="map_ldom:0,1,2,3", time="01:00:00", cache_mode="cold",
-                exclude="nid002450", cache_image=True, reservation="cscs")
+                exclude=exclude, cache_image=True, reservation="cscs")
 
 
 def frozen():
@@ -162,6 +162,150 @@ def test_sync_save_plan_matches_accepted_training_and_is_guarded():
         V["post_combine_profile"](p)
 
 
+def gloo_save_plan():
+    p = planned("sync-save-gloo", site="config-checkpoint.toml",
+                exclude="nid002450,nid002932,nid002966,nid002968")
+    p["source_snapshot"] = dict(tree=V["SAVE_GLOO_TREE"], sha256=V["SAVE_GLOO_ARCHIVE"],
+                                manifest_sha256=V["SAVE_GLOO_MANIFEST"])
+    return p
+
+
+def local_results_save_plan():
+    p = planned("sync-save-local-results", site="config-checkpoint.toml",
+                exclude="nid002450,nid002932,nid002966,nid002968")
+    p["source_snapshot"] = dict(tree=V["SAVE_LOCAL_TREE"], sha256=V["SAVE_LOCAL_ARCHIVE"],
+                                manifest_sha256=V["SAVE_LOCAL_MANIFEST"])
+    return p
+
+
+def test_local_results_full_layout_matches_gloo_training_and_is_guarded():
+    p, base = local_results_save_plan(), gloo_save_plan()
+    assert p["args"] == base["args"] + list(V["SAVE_LOCAL_FLAGS"])
+    assert p["source"] == base["source"] | {"commit": V["SAVE_LOCAL_SOURCE"]}
+    for key in ("resources", "prepare", "image", "cache", "phases", "environment", "scratch_root"):
+        assert p[key] == base[key]
+    assert {k: v for k, v in p["procedure"].items() if k != "launch_blocked"} == {
+        k: v for k, v in base["procedure"].items() if k != "launch_blocked"}
+    assert V["post_combine_profile"](p)
+    with pytest.raises(ValueError, match="launch blocked"):
+        run(p)
+    p["args"].pop()
+    with pytest.raises(ValueError, match="checkpoint options"):
+        V["post_combine_profile"](p)
+
+
+def test_gloo_save_plan_changes_only_reviewed_inputs():
+    p = gloo_save_plan()
+    base = planned("sync-save", exclude=p["resources"]["exclude"])
+    assert p["args"] == base["args"] + [V["SAVE_GLOO_FLAG"]]
+    assert p["source"] == base["source"] | {"commit": V["SAVE_GLOO_SOURCE"]}
+    assert p["environment"] == base["environment"] | {"GLOO_SOCKET_IFNAME": "hsn0"}
+    assert p["scratch_root"] == V["SAVE_GLOO_SCRATCH"]
+    for key in ("resources", "prepare", "image", "cache", "phases"):
+        assert p[key] == base[key]
+    assert {k: v for k, v in p["procedure"].items() if k != "launch_blocked"} == {
+        k: v for k, v in base["procedure"].items() if k != "launch_blocked"}
+    assert V["post_combine_profile"](p)
+    with pytest.raises(ValueError, match="launch blocked"):
+        run(p)
+
+
+@pytest.mark.parametrize(("field", "key", "value"), [
+    ("source_snapshot", "tree", "mismatch"),
+    ("environment", "GLOO_SOCKET_IFNAME", "lo"),
+    ("resources", "nodes", 2),
+    ("cache", "mode", "warm"),
+    (None, "scratch_root", "/dev/shm/apertus-amd"),
+])
+def test_gloo_save_rejects_unreviewed_inputs(field, key, value):
+    p = gloo_save_plan()
+    (p if field is None else p[field])[key] = value
+    with pytest.raises(ValueError, match="unexpected full-layout"):
+        V["post_combine_profile"](p)
+
+
+def test_gloo_save_checks_local_manager_socket_budget():
+    suffix = "22404-766889-20261127T155533Z-6b2a8f08-15/probe/cache-63/tmp"
+    V["verify_checkpoint_socket_path"](f"/dev/shm/apa/{suffix}")
+    for path in (f"/dev/shm/apertus-amd/{suffix}", f"/dev/shm/apa/{suffix}/overlong"):
+        with pytest.raises(ValueError, match="socket path"):
+            V["verify_checkpoint_socket_path"](path)
+
+
+@pytest.mark.parametrize("rank", [0, 63])
+def test_gloo_save_and_legacy_ck_prewarm_accept_only_their_own_scratch(rank):
+    gloo = gloo_save_plan()
+    local_results = local_results_save_plan()
+    legacy = planned("sync-save")
+    check = V["verify_ck_prewarm_inputs"]
+    job = f"22404-766893-20261127T161715Z-f0dcc4d0-{rank // 4}"
+    xdg = f"{job}/probe/cache-{rank}/xdg"
+    env = dict(LOCAL_RANK=str(rank % 4), SLURM_NODEID=str(rank // 4))
+    for plan_data, other in ((gloo, legacy), (local_results, legacy), (legacy, gloo)):
+        path = f"{plan_data['scratch_root']}/{xdg}"
+        assert check(plan_data, rank, env | {"XDG_CACHE_HOME": path}) == (rank % 4, Path(path))
+        for change in ({"XDG_CACHE_HOME": f"{other['scratch_root']}/{xdg}"},
+                       {"XDG_CACHE_HOME": path.replace(f"cache-{rank}/", "cache-64/")},
+                       {"XDG_CACHE_HOME": path, "SLURM_NODEID": "16"}):
+            with pytest.raises(ValueError, match="CK prewarm inputs"):
+                check(plan_data, rank, env | change)
+
+
+@pytest.mark.parametrize("fault", [None, "backend", "size", "group", "device", "order", "incomplete"])
+def test_save_metadata_observer_requires_exact_cpu_stage_order_and_restores_wrappers(fault):
+    class Plan:
+        pass
+
+    class Result:
+        pass
+
+    class Wrapper:
+        group, rank, coordinator_rank = "gloo", 4, 0
+
+        def get_world_size(self):
+            return 8 if fault == "size" else V["WORLD"]
+
+        def gather_object(self, value):
+            return value
+
+    calls = []
+
+    def broadcast(tensor, *, src, group):
+        calls.append((src, group))
+
+    dist = SimpleNamespace(group=SimpleNamespace(WORLD="nccl"), get_rank=lambda: 4,
+                           get_backend=lambda group: group, get_world_size=lambda group: V["WORLD"],
+                           broadcast=broadcast)
+    trace = []
+    observer = V["observe_save_metadata"]
+    gather = Wrapper.gather_object
+
+    def invoke():
+        with observer(dist, Wrapper, Plan, Result, lambda event, **fields: trace.append((event, fields["stage"]))):
+            wrapper = Wrapper()
+            if fault == "backend":
+                wrapper.group = dist.group.WORLD
+            assert wrapper.gather_object(Plan()) is not None
+            if fault == "group":
+                wrapper.group = "".join(("gl", "oo"))
+            if fault != "order":
+                assert len(wrapper.gather_object([Result()])) == 1
+            if fault != "incomplete":
+                status = SimpleNamespace(device=SimpleNamespace(type="cuda" if fault == "device" else "cpu"),
+                                         numel=lambda: 1)
+                dist.broadcast(status, src=0, group=wrapper.group)
+
+    if fault is None:
+        invoke()
+        assert trace == [(event, stage) for stage in V["SAVE_GLOO_STAGES"]
+                         for event in ("checkpoint_gloo_enter", "checkpoint_gloo_return")]
+        assert calls == [(0, "gloo")]
+    else:
+        with pytest.raises(ValueError, match="checkpoint metadata|Gloo save"):
+            invoke()
+    assert Wrapper.gather_object is gather and dist.broadcast is broadcast
+
+
 def test_sync_save_observer_records_full_state_and_native_return(tmp_path):
     target = tmp_path / "checkpoints"
     batch = V["BATCH"]
@@ -189,9 +333,99 @@ def test_sync_save_observer_records_full_state_and_native_return(tmp_path):
         training.save_checkpoint_and_time(1)
     trace.append(dict(event="completed"))
     assert V["verify_sync_save_trace"](trace, 0) > 0
+    with pytest.raises(ValueError, match="metadata collective evidence"):
+        V["verify_sync_save_trace"](trace, 0, metadata_gloo=True)
+    gloo_trace = trace[:3] + [
+        dict(event=event, stage=stage) for stage in V["SAVE_GLOO_STAGES"]
+        for event in ("checkpoint_gloo_enter", "checkpoint_gloo_return")
+    ] + trace[3:]
+    assert V["verify_sync_save_trace"](gloo_trace, 0, metadata_gloo=True) > 0
     del trace[2]
     with pytest.raises(ValueError, match="save evidence"):
         V["verify_sync_save_trace"](trace, 0)
+
+
+def test_checkpoint_writer_reports_logical_and_backing_sizes_without_copying():
+    class Tensor:
+        dtype, shape, device = "float32", (8,), "cuda:0"
+
+        def __init__(self, elements, storage):
+            self.elements, self.storage = elements, storage
+
+        def numel(self):
+            return self.elements
+
+        def element_size(self):
+            return 4
+
+        def untyped_storage(self):
+            if self.storage is None:
+                raise NotImplementedError("no backing storage")
+            return SimpleNamespace(nbytes=lambda: self.storage)
+
+    item = lambda key: SimpleNamespace(index=SimpleNamespace(fqn=key))
+    values = [(item("item"), Tensor(16, 64)), (item("view"), Tensor(8, 4096)), (item("other"), Tensor(1, None))]
+    result = V["checkpoint_writer_items"]([("path", "shard", ([], values))])
+    assert result["tensor_items"] == 3 and result["unavailable"] == 1
+    assert result["largest_item"]["key"] == "item" and result["largest_item"]["logical_bytes"] == 64
+    assert result["largest_backing"]["key"] == "view" and result["largest_backing"]["backing_bytes"] == 4096
+    opaque = V["checkpoint_writer_items"]([("path", "shard", ([], [(item("opaque"), Tensor(10, None))]))])
+    assert opaque["largest_item"]["logical_bytes"] == 40 and opaque["largest_item"]["backing_bytes"] is None
+    assert opaque["largest_backing"] is None and opaque["unavailable"] == 1
+
+
+@pytest.mark.parametrize("fault", [False, True])
+def test_checkpoint_setup_observer_has_no_headroom_gate_and_restores_native_writer(fault):
+    notes = []
+
+    class Writer:
+        def prepare_write_data(self, plan):
+            assert plan == "native"
+            if fault:
+                raise OSError("native writer failure")
+            self.results_queue = Queue()
+            self.write_buckets = []
+            return plan
+
+    native = Writer.prepare_write_data
+    observer = V["observe_checkpoint_writer"]
+
+    def invoke():
+        with observer(Writer, lambda phase, **details: notes.append((phase, {"available": 0, **details}))):
+            assert Writer().prepare_write_data("native") == "native"
+
+    if fault:
+        with pytest.raises(OSError, match="native writer failure"):
+            invoke()
+        assert [phase for phase, _ in notes] == ["writer_setup_enter"]
+    else:
+        invoke()
+        assert [phase for phase, _ in notes] == ["writer_setup_enter", "writer_setup_return", "writer_items"]
+        assert notes[1][1]["result_queue"] == "Queue"
+        assert notes[2][1]["tensor_items"] == 0
+    assert Writer.prepare_write_data is native
+
+
+@pytest.mark.parametrize(("buckets", "queue_kind", "serialized", "ok"), [
+    (1, "Queue", True, True),
+    (0, "NoneType", True, True),
+    (1, "AutoProxy[Queue]", True, False),
+    (1, "Queue", False, False),
+    (2, "Queue", True, False),
+])
+def test_local_results_save_evidence_checks_backend_not_memory(buckets, queue_kind, serialized, ok):
+    rows = [dict(event="checkpoint_memory", phase=phase, node={"MemAvailable": "0 kB"})
+            for phase in ("save_entry", "state_enter", "state_return", "plan_return",
+                          "writer_setup_enter", "writer_setup_return", "writer_items")]
+    rows[-2].update(result_queue=queue_kind, serialized_writers=serialized, write_buckets=buckets)
+    rows[-1].update(tensor_items=0, unavailable=0, largest_item=None, largest_backing=None)
+    if ok:
+        assert V["verify_local_results_save_trace"](rows, 16)["tensor_items"] == 0
+        with pytest.raises(ValueError, match="boundary measurements"):
+            V["verify_local_results_save_trace"](rows[1:], 16)
+    else:
+        with pytest.raises(ValueError, match="in-process queue evidence"):
+            V["verify_local_results_save_trace"](rows, 16)
 
 
 def test_checkpoint_inventory_requires_valid_referenced_extents(tmp_path):

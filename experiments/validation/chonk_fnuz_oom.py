@@ -62,6 +62,18 @@ POST_COMBINE_ARCHIVE = "d6ddcfaa036b6be5d0ca3dd691e20d83cc7061b252f31614f3605ffc
 POST_COMBINE_MANIFEST = "6b8165598bf892c22ea847d7e8b08e3ada3cc53b23bfb71b06b4d3e238bb5090"
 POST_COMBINE_ARGS = "2c6914ef575d19938376a5869830b82fa770ab7761c29312b6e00d609a57c267"
 SYNC_SAVE_ARGS = ("--save-interval", "1", "--ckpt-staging", "streamed")
+SAVE_GLOO_FLAG = "--ckpt-save-metadata-gloo"
+SAVE_GLOO_SOURCE = "3dc64dcdc88860f3ca6bd160e526dd38abc7a561"
+SAVE_GLOO_TREE = "afca813f7f49023396d93c8dbd6c8c8418b32d32"
+SAVE_GLOO_ARCHIVE = "4ed58b1db3fee448092739c8c9863e139ee08a56875904bb2626d2328906d620"
+SAVE_GLOO_MANIFEST = "b533549a0081d8986b086fdbd210dcf3df1c7aebb4f5014c15b2de10d4258d2d"
+SAVE_LOCAL_SOURCE = "88028be8e535c4e03108cf700b31c3b9a71a4758"
+SAVE_LOCAL_TREE = "6770c4312bc15690b8c79206c6044092ca3ac905"
+SAVE_LOCAL_ARCHIVE = "b2e62063d0cc0b124a66208373d435b11bfb30b4f2fb8fb9998dd47af20b014c"
+SAVE_LOCAL_MANIFEST = "71d3b356ad79812067d969cd9ca78ebee56fd3b63167f4e985eddd8b03025cfc"
+SAVE_LOCAL_FLAGS = ("--ckpt-serialize-node-writers", "--ckpt-sync-local-results")
+SAVE_GLOO_SCRATCH = "/dev/shm/apa"
+SAVE_GLOO_STAGES = ("plan", "write_results", "status")
 SYNC_SAVE_STATE = {"model0", "model1", "optimizer", "opt_param_scheduler", "rng_state"}
 FULL_LAYOUT = "Ettt|(tttttt|)*2,(ttttt|)*2,(tttttt|)*2,tttttL"
 POST_COMBINE_LAYERS = (
@@ -605,21 +617,33 @@ def verify_ck_handoffs(handoffs):
             raise ValueError(f"invalid CK handoff for node {node}")
 
 
+def verify_ck_prewarm_inputs(settings, rank, env):
+    """Check the frozen CK profile and the rank-private scratch path."""
+    local = int(env["LOCAL_RANK"])
+    xdg = Path(env["XDG_CACHE_HOME"])
+    scratch = "/dev/shm/apertus-amd"
+    if settings["source"]["commit"] in (SAVE_GLOO_SOURCE, SAVE_LOCAL_SOURCE):
+        if not post_combine_profile(settings):
+            raise ValueError("unexpected full-layout CK prewarm inputs")
+        scratch = SAVE_GLOO_SCRATCH
+    if (settings["image"]["sha256"] != CK_IMAGE or not settings.get("registry_image_path")
+            or settings["scratch_root"] != scratch
+            or settings["cache"]["mode"] != "cold"
+            or settings["procedure"]["timeout"] != 2700 or settings["cache"]["timeout"] != 300
+            or settings["resources"]["nodes"] != WORLD // 4 or settings["resources"]["gpus_per_node"] != 4
+            or rank % 4 != local or rank // 4 != int(env["SLURM_NODEID"])
+            or xdg.name != "xdg" or xdg.parent.name != f"cache-{rank}"
+            or not xdg.resolve().is_relative_to(scratch)):
+        raise ValueError("unexpected full-layout CK prewarm inputs")
+    return local, xdg
+
+
 def prewarm_ck(output, rank, emit):
     """Build once per node, seed one private object per rank, then gate training."""
     from apertus_amd.runtime import exchange, wait
 
     settings = json.loads((output.parent / "resolved.json").read_text())
-    local = int(os.environ["LOCAL_RANK"])
-    xdg = Path(os.environ["XDG_CACHE_HOME"])
-    if (settings["image"]["sha256"] != CK_IMAGE or not settings.get("registry_image_path")
-            or settings["cache"]["mode"] != "cold"
-            or settings["procedure"]["timeout"] != 2700 or settings["cache"]["timeout"] != 300
-            or settings["resources"]["nodes"] != WORLD // 4 or settings["resources"]["gpus_per_node"] != 4
-            or rank % 4 != local or rank // 4 != int(os.environ["SLURM_NODEID"])
-            or xdg.name != "xdg" or xdg.parent.name != f"cache-{rank}"
-            or not xdg.resolve().is_relative_to("/dev/shm/apertus-amd")):
-        raise ValueError("unexpected full-layout CK prewarm inputs")
+    local, xdg = verify_ck_prewarm_inputs(settings, rank, os.environ)
     node = rank // 4
     build = xdg.parent.parent / "ck-prewarm"
     source = build / "cold/xdg/te_ck_jit" / CK_OBJECT
@@ -3077,10 +3101,24 @@ def post_combine_profile(frozen):
     env, procedure = frozen["environment"], frozen["procedure"]
     snapshot = frozen["source_snapshot"]
     args = frozen["args"]
+    commit = frozen["source"]["commit"]
+    local_results = commit == SAVE_LOCAL_SOURCE
+    gloo = commit in (SAVE_GLOO_SOURCE, SAVE_LOCAL_SOURCE)
+    expected_source = {
+        SAVE_LOCAL_SOURCE: (SAVE_LOCAL_SOURCE, SAVE_LOCAL_TREE, SAVE_LOCAL_ARCHIVE, SAVE_LOCAL_MANIFEST),
+        SAVE_GLOO_SOURCE: (SAVE_GLOO_SOURCE, SAVE_GLOO_TREE, SAVE_GLOO_ARCHIVE, SAVE_GLOO_MANIFEST),
+    }.get(commit, (POST_COMBINE_SOURCE, POST_COMBINE_TREE, POST_COMBINE_ARCHIVE, POST_COMBINE_MANIFEST))
     if procedure.get("checkpoint") is True:
-        if tuple(args[-len(SYNC_SAVE_ARGS):]) != SYNC_SAVE_ARGS:
+        suffix = SYNC_SAVE_ARGS + ((SAVE_GLOO_FLAG,) if gloo else ()) + (SAVE_LOCAL_FLAGS if local_results else ())
+        if tuple(args[-len(suffix):]) != suffix:
             raise ValueError("unexpected synchronous replay checkpoint options")
-        args = args[:-len(SYNC_SAVE_ARGS)]
+        args = args[:-len(suffix)]
+    if gloo and (
+        procedure.get("checkpoint") is not True or env.get("GLOO_SOCKET_IFNAME") != "hsn0"
+        or frozen["scratch_root"] != SAVE_GLOO_SCRATCH or frozen["cache"]["mode"] != "cold"
+        or (frozen["resources"]["nodes"], frozen["resources"]["gpus_per_node"]) != (16, 4)
+    ):
+        raise ValueError("unexpected full-layout Gloo save inputs")
     disabled = (NOTIFY_TRACE, DEPENDENCY_TRACE, PREFIX_TRACE, P2P_PAIR_TRACE, LATER_P2P_TRACE,
                 LATER_PHASE_TRACE, REVERSE_READY_TRACE, STALL_TRACE, HANDOFF_TRACE, OWNERSHIP_TRACE,
                 REDUCED_DRAIN_TRACE, PP1_ALLOCATOR_TRACE, PP1_LIFETIME_TRACE, PP1_COMPLETION_TRACE)
@@ -3089,9 +3127,8 @@ def post_combine_profile(frozen):
         or sha256_bytes(json.dumps(args, separators=(",", ":")).encode()).hexdigest()
         != POST_COMBINE_ARGS
         or frozen["entrypoint"] != "pretrain_gpt.py"
-        or frozen["source"]["commit"] != POST_COMBINE_SOURCE
-        or (snapshot["tree"], snapshot["sha256"], snapshot["manifest_sha256"])
-        != (POST_COMBINE_TREE, POST_COMBINE_ARCHIVE, POST_COMBINE_MANIFEST)
+        or (frozen["source"]["commit"], snapshot["tree"], snapshot["sha256"], snapshot["manifest_sha256"])
+        != expected_source
         or frozen["image"]["sha256"] != CK_IMAGE
         or env.get(CK_PREWARM) != CK_NODE_VERIFIED or env.get(UCCL_CPU_TIMEOUT) != "600"
         or any(env.get(key, "0") != "0" for key in disabled)
@@ -3104,17 +3141,160 @@ def post_combine_profile(frozen):
     return True
 
 
-def observe_sync_save(training, checkpointing, target, emit, saved_updates):
+def verify_checkpoint_socket_path(tmpdir):
+    """Check the pinned Python Manager address budget before starting training."""
+    parent = Path(tmpdir)
+    address = parent / "pymp-XXXXXXXX" / "listener-XXXXXXXX"
+    if not parent.is_relative_to(SAVE_GLOO_SCRATCH) or len(os.fsencode(address)) > 107:
+        raise ValueError("unexpected full-layout checkpoint socket path")
+
+
+@contextmanager
+def observe_save_metadata(dist, wrapper_cls, plan_cls, result_cls, emit, *, memory=None):
+    """Check save collectives without moving tensors or adding collectives."""
+    gather, broadcast = wrapper_cls.gather_object, dist.broadcast
+    default = dist.group.WORLD
+    rank = dist.get_rank()
+    if dist.get_backend(default) != "nccl" or dist.get_world_size(default) != WORLD:
+        raise ValueError("unexpected default checkpoint group")
+    stages, group = [], None
+
+    def enter(stage):
+        if len(stages) >= len(SAVE_GLOO_STAGES) or stage != SAVE_GLOO_STAGES[len(stages)]:
+            raise ValueError("unexpected Gloo save metadata order")
+        emit("checkpoint_gloo_enter", stage=stage)
+
+    def finish(stage):
+        stages.append(stage)
+        emit("checkpoint_gloo_return", stage=stage)
+        if memory is not None and stage == "plan":
+            memory("plan_return")
+
+    @wraps(gather)
+    def observed_gather(wrapper, value):
+        nonlocal group
+        if (wrapper.group is None or wrapper.group is default or dist.get_backend(wrapper.group) != "gloo"
+                or wrapper.get_world_size() != WORLD or wrapper.rank != rank or wrapper.coordinator_rank != 0):
+            raise ValueError("unexpected checkpoint metadata gather group")
+        if group is None:
+            group = wrapper.group
+        if group is not wrapper.group:
+            raise ValueError("checkpoint metadata gather switched groups")
+        if isinstance(value, plan_cls):
+            stage = "plan"
+        elif isinstance(value, list) and all(isinstance(row, result_cls) for row in value):
+            stage = "write_results"
+        else:
+            raise ValueError("unexpected checkpoint metadata payload")
+        enter(stage)
+        result = gather(wrapper, value)
+        finish(stage)
+        return result
+
+    @wraps(broadcast)
+    def observed_broadcast(tensor, *args, **kwargs):
+        if group is None or kwargs.get("group") is not group:
+            return broadcast(tensor, *args, **kwargs)
+        if tensor.device.type != "cpu" or tensor.numel() != 1 or kwargs.get("src") != 0:
+            raise ValueError("unexpected Gloo save status tensor")
+        enter("status")
+        result = broadcast(tensor, *args, **kwargs)
+        finish("status")
+        return result
+
+    wrapper_cls.gather_object, dist.broadcast = observed_gather, observed_broadcast
+    try:
+        yield
+        if (tuple(stages) != SAVE_GLOO_STAGES or dist.group.WORLD is not default
+                or dist.get_backend(default) != "nccl"):
+            raise ValueError("incomplete Gloo save metadata or changed default group")
+    finally:
+        wrapper_cls.gather_object, dist.broadcast = gather, broadcast
+
+
+def checkpoint_memory_snapshot():
+    """Read inexpensive Linux counters only; missing procfs data is not a save gate."""
+    from apertus_amd.memory_telemetry import fields
+
+    return dict(
+        node=fields(Path("/proc/meminfo"), {
+            "MemAvailable", "MemFree", "AnonPages", "Dirty", "Writeback", "Shmem", "Unevictable", "Cached",
+        }),
+        process=fields(Path("/proc/self/status"), {"VmRSS", "VmHWM", "RssAnon", "RssShmem", "VmPin"}),
+    )
+
+
+def checkpoint_writer_items(buckets):
+    """Summarize staged tensor metadata without touching payloads or keeping tensor references."""
+    largest_item = largest_backing = None
+    tensor_items = unavailable = 0
+    for _, _, (_, tensors) in buckets:
+        for item, tensor in tensors:
+            tensor_items += 1
+            try:
+                info = dict(key=item.index.fqn, dtype=str(tensor.dtype), shape=list(tensor.shape),
+                            device=str(tensor.device), logical_bytes=tensor.numel() * tensor.element_size())
+            except (AttributeError, NotImplementedError, RuntimeError):
+                unavailable += 1
+                continue
+            try:
+                info["backing_bytes"] = tensor.untyped_storage().nbytes()
+            except (AttributeError, NotImplementedError, RuntimeError):
+                info["backing_bytes"] = None
+                unavailable += 1
+            if largest_item is None or info["logical_bytes"] > largest_item["logical_bytes"]:
+                largest_item = info
+            if info["backing_bytes"] is not None and (
+                largest_backing is None or info["backing_bytes"] > largest_backing["backing_bytes"]
+            ):
+                largest_backing = info
+    return dict(tensor_items=tensor_items, unavailable=unavailable, largest_item=largest_item,
+                largest_backing=largest_backing)
+
+
+@contextmanager
+def observe_checkpoint_writer(writer_cls, memory):
+    """Report the writer's setup boundary and logical/backing sizes, without gating it."""
+    prepare = writer_cls.prepare_write_data
+
+    @wraps(prepare)
+    def observe(writer, *args, **kwargs):
+        memory("writer_setup_enter")
+        result = prepare(writer, *args, **kwargs)
+        # Capture memory before walking the write buckets.
+        memory("writer_setup_return", result_queue=type(writer.results_queue).__name__,
+               serialized_writers=getattr(writer, "streamed_writer_lock", None) is not None,
+               write_buckets=len(writer.write_buckets))
+        memory("writer_items", **checkpoint_writer_items(writer.write_buckets))
+        return result
+
+    writer_cls.prepare_write_data = observe
+    try:
+        yield
+    finally:
+        writer_cls.prepare_write_data = prepare
+
+
+def observe_sync_save(training, checkpointing, target, emit, saved_updates, *,
+                      metadata_gloo=False, local_results=False):
     """Record native checkpoint boundaries and state keys without examining GPU tensors."""
     generate, original_save = checkpointing.generate_state_dict, training.save_checkpoint_and_time
     active = completed = False
     generated = 0
 
+    def memory(phase, **details):
+        emit("checkpoint_memory", phase=phase, **details,
+             **({} if phase == "writer_items" else checkpoint_memory_snapshot()))
+
     @wraps(generate)
     def state(*args, **kwargs):
         nonlocal generated
+        if active and metadata_gloo:
+            memory("state_enter")
         result = generate(*args, **kwargs)
         if active:
+            if metadata_gloo:
+                memory("state_return")
             scheduler_steps = result["opt_param_scheduler"]["num_steps"]
             if (generated or not SYNC_SAVE_STATE <= result.keys() or result["iteration"] != 1
                     or result["args"].consumed_train_samples != BATCH or scheduler_steps != BATCH
@@ -3133,13 +3313,31 @@ def observe_sync_save(training, checkpointing, target, emit, saved_updates):
                 or settings.consumed_train_samples != BATCH or settings.save != str(target)
                 or settings.ckpt_format != "torch_dist" or settings.async_save
                 or settings.no_save_optim or settings.no_save_rng
+                or getattr(settings, "ckpt_save_metadata_gloo", False) is not metadata_gloo
+                or getattr(settings, "ckpt_sync_local_results", False) is not local_results
+                or getattr(settings, "ckpt_serialize_node_writers", False) is not local_results
                 or settings.ckpt_staging != "streamed" or kwargs.get("non_persistent_ckpt")):
             raise ValueError("unexpected synchronous checkpoint boundary")
         emit("checkpoint_enter", iteration=iteration, consumed_samples=BATCH)
+        if metadata_gloo:
+            memory("save_entry")
         start = monotonic()
         active = True
         try:
-            result = original_save(iteration, *args, **kwargs)
+            if metadata_gloo:
+                from torch import distributed
+                from torch.distributed.checkpoint import SavePlan
+                from torch.distributed.checkpoint.storage import WriteResult
+                from megatron.core.dist_checkpointing.strategies import filesystem_async, state_dict_saver
+
+                with (
+                    observe_save_metadata(distributed, state_dict_saver._DistWrapper, SavePlan, WriteResult, emit,
+                                          memory=memory),
+                    observe_checkpoint_writer(filesystem_async.FileSystemWriterAsync, memory),
+                ):
+                    result = original_save(iteration, *args, **kwargs)
+            else:
+                result = original_save(iteration, *args, **kwargs)
         finally:
             active = False
         if generated != 1:
@@ -3152,7 +3350,7 @@ def observe_sync_save(training, checkpointing, target, emit, saved_updates):
     return lambda: completed
 
 
-def verify_sync_save_trace(rows, rank):
+def verify_sync_save_trace(rows, rank, *, metadata_gloo=False):
     """Require one terminal save after the accepted update on every rank."""
     names = ("update_exit", "checkpoint_enter", "checkpoint_state", "checkpoint_exit", "completed")
     receipts = [row for row in rows if row["event"] in names]
@@ -3163,7 +3361,30 @@ def verify_sync_save_trace(rows, rank):
             or not SYNC_SAVE_STATE <= set(receipts[2].get("keys", []))
             or not 0 < receipts[3].get("seconds", 0) < math.inf):
         raise ValueError(f"rank {rank} missing completed synchronous save evidence")
+    if metadata_gloo:
+        events = ("checkpoint_gloo_enter", "checkpoint_gloo_return")
+        sequence = [(i, row["event"], row.get("stage")) for i, row in enumerate(rows) if row["event"] in events]
+        if ([(event, stage) for _, event, stage in sequence]
+                != [(event, stage) for stage in SAVE_GLOO_STAGES for event in events]
+                or not rows.index(receipts[2]) < sequence[0][0] < sequence[-1][0] < rows.index(receipts[3])):
+            raise ValueError(f"rank {rank} missing Gloo metadata collective evidence")
     return receipts[3]["seconds"]
+
+
+def verify_local_results_save_trace(rows, rank):
+    """Verify writer configuration after the run, independently of measured memory."""
+    phases = ("save_entry", "state_enter", "state_return", "plan_return",
+              "writer_setup_enter", "writer_setup_return", "writer_items")
+    samples = [row for row in rows if row["event"] == "checkpoint_memory"]
+    if tuple(row["phase"] for row in samples) != phases:
+        raise ValueError(f"rank {rank} missing checkpoint boundary measurements")
+    setup, items = samples[-2:]
+    buckets = setup.get("write_buckets")
+    queue_kind = setup.get("result_queue")
+    if (buckets not in (0, 1) or setup.get("serialized_writers") is not True
+            or queue_kind != ("Queue" if buckets else "NoneType")):
+        raise ValueError(f"rank {rank} missing serialized writer or in-process queue evidence")
+    return {key: items[key] for key in ("tensor_items", "unavailable", "largest_item", "largest_backing")}
 
 
 def checkpoint_inventory(root, *, reader=None):
@@ -3936,8 +4157,14 @@ def run_training(output, source, entrypoint, argv):
         raise ValueError("diagnostic requires 64 ranks without checkpoint I/O or profiling")
     post_combine = any(a.split("=", 1)[0] == POST_COMBINE_FLAG for a in argv)
     checkpoint = None
+    metadata_gloo = False
+    local_results = False
     if post_combine:
         frozen = json.loads((output.parent / "resolved.json").read_text())
+        local_results = frozen["source"]["commit"] == SAVE_LOCAL_SOURCE
+        metadata_gloo = local_results or frozen["source"]["commit"] == SAVE_GLOO_SOURCE
+        manifest_hash = (SAVE_LOCAL_MANIFEST if local_results else
+                         SAVE_GLOO_MANIFEST if metadata_gloo else POST_COMBINE_MANIFEST)
         if frozen["procedure"].get("checkpoint") is True:
             checkpoint = output / "checkpoints"
             if checkpoint.exists() or checkpoint.is_symlink():
@@ -3946,8 +4173,10 @@ def run_training(output, source, entrypoint, argv):
         if (expected_argv != argv or frozen["entrypoint"] != entrypoint
                 or not post_combine_profile(frozen)
                 or any(os.environ.get(k) != v for k, v in frozen["environment"].items())
-                or sha256(Path("/apertus/source/manifest.json")) != POST_COMBINE_MANIFEST):
+                or sha256(Path("/apertus/source/manifest.json")) != manifest_hash):
             raise ValueError("live and frozen full-layout replay inputs disagree")
+        if metadata_gloo:
+            verify_checkpoint_socket_path(os.environ["TMPDIR"])
     elif any(a.split("=", 1)[0] == "--save" for a in argv):
         raise ValueError("unexpected save in a no-checkpoint diagnostic")
     head_chunk = head_chunk_size(argv)
@@ -4029,7 +4258,8 @@ def run_training(output, source, entrypoint, argv):
                     from megatron.training import checkpointing, training
 
                     observer["saved"] = observe_sync_save(
-                        training, checkpointing, checkpoint, emit, observer["count"])
+                        training, checkpointing, checkpoint, emit, observer["count"],
+                        metadata_gloo=metadata_gloo, local_results=local_results)
                 if kda_release:
                     emit("kda_release_verified", **evidence)
                     if not scoped_kda:
@@ -4065,6 +4295,8 @@ def check(run):
         frozen = json.loads((run / "resolved.json").read_text())
         post_combine = post_combine_profile(frozen)
         sync_save = post_combine and frozen["procedure"].get("checkpoint") is True
+        local_results = sync_save and frozen["source"]["commit"] == SAVE_LOCAL_SOURCE
+        metadata_gloo = sync_save and frozen["source"]["commit"] in (SAVE_GLOO_SOURCE, SAVE_LOCAL_SOURCE)
         expected_threads = compile_threads(frozen.get("environment", {}))
         mapped = set(frozen["procedure"]["memory_mapping_ranks"])
         chunk = head_chunk_size(frozen["args"])
@@ -4118,12 +4350,15 @@ def check(run):
         observed_mappings = []
         backward_peaks = {}
         save_times = []
+        save_items = {}
         for r in range(WORLD):
             gpu = [json.loads(line) for line in (output / f"gpu-progress-rank-{r}.jsonl").read_text().splitlines()]
             if post_combine:
                 backward_peaks[r] = verify_post_combine_trace(gpu, r)
             if sync_save:
-                save_times.append(verify_sync_save_trace(gpu, r))
+                save_times.append(verify_sync_save_trace(gpu, r, metadata_gloo=metadata_gloo))
+            if local_results:
+                save_items[r] = verify_local_results_save_trace(gpu, r)
             if kda_release:
                 expected = (KDA_RELEASE["commit"], KDA_RELEASE["sha256"])
                 names = ("kda_release_verified", "kda_release_backward_enter",
@@ -4218,6 +4453,13 @@ def check(run):
                 checkpoint_seconds={"min": min(save_times), "max": max(save_times)},
                 checkpoint_verified_ranks=list(range(WORLD)),
             )
+            if metadata_gloo:
+                result.update(checkpoint_save_metadata_backend="gloo",
+                              checkpoint_save_metadata_stages=list(SAVE_GLOO_STAGES),
+                              checkpoint_default_backend="nccl")
+            if local_results:
+                result.update(checkpoint_writer_results_queue="in_process", checkpoint_node_writer_cap=1,
+                              checkpoint_writer_items=save_items)
         elif (output / "checkpoints").exists():
             raise ValueError("unexpected checkpoint directory")
         result.update(status="passed", ranks=WORLD, updates=1, observed_mapping_ranks=observed_mappings)

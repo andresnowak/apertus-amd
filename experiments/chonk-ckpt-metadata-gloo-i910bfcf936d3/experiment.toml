@@ -1,0 +1,35 @@
+# Signed checkpoint writer fixture; no model training or full-size checkpoint.
+nodes = 2
+entrypoint = "tests/test_utils/python_scripts/qualify_checkpoint_metadata_gloo.py"
+args = []
+
+[source]
+repository = "git@github.com:boeschf/Megatron-LM-MoE.git"
+commit = "3dc64dcdc88860f3ca6bd160e526dd38abc7a561"
+excluded_submodules = ["_research"]
+
+[image]
+store = "apertus-amd-images"
+sha256 = "910bfcf936d3f7a1dfd17dc560481cfeff6c5d9a7f5619c14f43b17348a28490"
+
+[environment]
+GLOO_SOCKET_IFNAME = "hsn0"
+NCCL_DEBUG = "INFO"
+NCCL_RUNTIME_CONNECT = "0"
+OFI_NCCL_PROTOCOL = "SENDRECV"
+NCCL_CROSS_NIC = "0"
+NCCL_PXN_DISABLE = "1"
+NCCL_NET_GDR_LEVEL = "PHB"
+NCCL_NET_FORCE_FLUSH = "1"
+HSA_ENABLE_IPC_MODE_LEGACY = "1"
+NCCL_P2P_LEVEL = "SYS"
+TORCH_NCCL_ASYNC_ERROR_HANDLING = "1"
+OMP_NUM_THREADS = "4"
+
+[procedure]
+kind = "probe"
+timeout = 1200
+gpu_identity_timeout = 600
+startup_trace = true
+validation = "../validation/checkpoint_metadata_gloo.py"
+launch_blocked = "The signed checkpoint metadata round-trip requires exact one-shot outside-sandbox approval."
