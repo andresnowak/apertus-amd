@@ -1,0 +1,113 @@
+# Matched EP16 native UCCL candidate. Launch requires separate resource approval.
+# Both arms use the routing fix and moe_act. Compare only dispatcher selection.
+# Retain default compilation, windows 11-26/45-60, and checkpoint at update 60.
+nodes = 16
+entrypoint = "pretrain_gpt.py"
+prepare = [["make", "-C", "megatron/core/datasets"]]
+args = [
+  "--num-layers", "42", "--hidden-size", "3584", "--ffn-hidden-size", "17280",
+  "--num-attention-heads", "28", "--group-query-attention", "--num-query-groups", "7",
+  "--kv-channels", "128", "--normalization", "RMSNorm", "--qk-layernorm", "--sandwich-norm",
+  "--residual-output-scaling", "--scale-embeddings-by-sqrt-hidden",
+  "--untie-embeddings-and-output-weights", "--disable-bias-linear", "--sssglu",
+  "--position-embedding-type", "rope", "--rotary-base", "10000", "--no-rope-freq", "1",
+  "--seq-length", "4096", "--max-position-embeddings", "4096",
+  "--vocab-size", "200063", "--make-vocab-size-divisible-by", "128",
+  "--attention-dropout", "0", "--hidden-dropout", "0", "--init-method-std", "0.016703827619526525",
+  "--enable-experimental", "--experimental-attention-variant", "kda",
+  "--linear-attention-freq", "([1,1,1,0]*10+[1,0])",
+  "--linear-attention-safe-output-gate", "--attention-output-gate",
+  "--linear-conv-kernel-dim", "4", "--linear-key-head-dim", "128",
+  "--linear-value-head-dim", "128", "--linear-num-key-heads", "28", "--linear-num-value-heads", "28",
+  "--transformer-impl", "transformer_engine", "--attention-backend", "auto",
+  "--num-experts", "256", "--moe-router-topk", "8", "--moe-layer-freq", "([0]*3+[1]*39)",
+  "--moe-ffn-hidden-size", "1920", "--moe-latent-size", "1792",
+  "--moe-shared-expert-intermediate-size", "1920", "--moe-grouped-gemm", "--moe-permute-fusion",
+  "--moe-token-dispatcher-type", "flex", "--moe-flex-dispatcher-backend", "deepep",
+  "--moe-router-score-function", "sigmoid",
+  "--moe-router-dtype", "fp32", "--moe-router-topk-scaling-factor", "2.5",
+  "--moe-router-load-balancing-type", "quantile_balancing", "--moe-aux-loss-coeff", "0.0",
+  "--moe-router-quantile-balancing-method", "histogram", "--moe-router-quantile-balancing-ema", "0",
+  "--tensor-model-parallel-size", "1", "--pipeline-model-parallel-size", "4",
+  "--pipeline-model-parallel-layout", "Ettt|ttttt|tttttt|ttttt|tttttt|ttttt|tttttt|ttttttL",
+  "--context-parallel-size", "1", "--expert-model-parallel-size", "16", "--expert-tensor-parallel-size", "1",
+  "--micro-batch-size", "1", "--global-batch-size", "512", "--bf16", "--main-grads-dtype", "fp32",
+  "--optimizer", "md_decoupling", "--use-layer-wise-distributed-optimizer", "--weight-decay", "0",
+  "--use-orthogonal-updates", "--muon-coefficient-type", "polar_express", "--muon-scale-mode", "shape_up",
+  "--muon-router-scale-mode", "none", "--muon-momentum", "0.95", "--muon-use-nesterov",
+  "--hypersphere-mode", "row", "--hypersphere-embedding-mode", "row", "--hypersphere-router-mode", "row",
+  "--hypersphere-radius-mode", "fan_in", "--md-router-use-orthogonal-updates", "True",
+  "--hypersphere-gains-mode", "rowcol", "--hypersphere-gains-mode-router", "rowcol",
+  "--hypersphere-gains-mode-embedding", "none", "--gain-parametrization", "softplus",
+  "--lr", "0.00616", "--min-lr", "0.0001", "--matrix-lr", "0.0308", "--gains-lr", "0.00616",
+  "--lr-decay-style", "linear", "--lr-warmup-iters", "800", "--lr-decay-iters", "476832",
+  "--min-lr-mode", "absolute", "--adam-beta1", "0.9", "--adam-beta2", "0.95", "--clip-grad", "1",
+  "--recompute-granularity", "selective", "--recompute-modules", "layernorm", "linear_attn", "moe_act",
+  "--no-gradient-accumulation-fusion", "--no-overlap-p2p-communication",
+  "--train-iters", "15", "--seed", "42", "--save-interval", "60", "--ckpt-format", "torch",
+  "--mock-data", "--tokenizer-type", "NullTokenizer", "--split", "100,0,0", "--num-workers", "0",
+  "--no-create-attention-mask-in-dataloader", "--eval-iters", "0", "--eval-interval", "100000",
+  "--log-interval", "1", "--log-throughput", "--distributed-timeout-minutes", "20",
+  "--empty-unused-memory-level", "1", "--manual-gc", "--manual-gc-interval", "100",
+  "--disable-jit-fuser",
+]
+
+[source]
+repository = "git@github.com:boeschf/Megatron-LM-MoE.git"
+commit = "ee4478557587d58376025435c9dada0fe4ac1f4e"
+excluded_submodules = ["_research"]
+
+[image]
+store = "apertus-amd-images"
+sha256 = "910bfcf936d3f7a1dfd17dc560481cfeff6c5d9a7f5619c14f43b17348a28490"
+
+[environment]
+NCCL_DEBUG = "INFO"
+NCCL_P2P_DISABLE = "0"
+MAX_JOBS = "1"
+NVTE_FLASH_ATTN = "1"
+NVTE_FUSED_ATTN = "1"
+NVTE_UNFUSED_ATTN = "1"
+KDA_ALOG_PER_CHANNEL = "1"
+BEVERIN_COMM_WARMUP = "1"
+BEVERIN_COMM_WARMUP_PARTS = "ar,p2p,a2a"
+NCCL_RUNTIME_CONNECT = "0"
+SS_BALLAST_GB = "0"
+PYTORCH_HIP_ALLOC_CONF = "expandable_segments:True"
+APERTUS_GPU_MEM_CAP_GIB = "72"
+TORCH_COMPILE_DISABLE = "0"
+APERTUS_COMPILE_TRACE = "1"
+TORCH_LOGS = "recompiles,graph_breaks"
+UCCL_EP_TRANSPORT = "cxi"
+UCCL_SOCKET_IFNAME = "hsn"
+UCCL_CXI_THREADING = "safe"
+UCCL_DEBUG = "INFO"
+UCCL_DEBUG_SUBSYS = "ALL"
+UCCL_EP_CONFIG_CHECK = "1"
+UCCL_EP_ENABLE_AGGRESSIVE_ATOMIC = "1"
+HSA_TOOLS_LIB = "/opt/venv/lib/python3.12/site-packages/_rocm_sdk_devel/lib/librocm-debug-agent.so.2"
+UCCL_EP_CPU_TIMEOUT_SECS = "120"
+GPU_MAX_HW_QUEUES = "16"
+TORCHDYNAMO_DISABLE = "1"
+FI_MR_CACHE_MONITOR = "disabled"
+HSA_ENABLE_IPC_MODE_LEGACY = "1"
+NCCL_PROTO = "^LL128"
+UCCL_EP_DEDICATED_NIC_PER_GPU = "1"
+HSA_ENABLE_RUNTIME_TOOLS = "1"
+TORCH_NCCL_ENABLE_TIMING = "1"
+TORCH_NCCL_TRACE_BUFFER_SIZE = "2000"
+TORCH_NCCL_DUMP_ON_TIMEOUT = "1"
+TORCH_NCCL_DEBUG_INFO_TEMP_FILE = "/apertus/output/fr_rank_"
+TORCH_FR_DUMP_TEMP_FILE = "/apertus/output/fr_rank_"
+TORCH_NCCL_WAIT_TIMEOUT_DUMP_MILSEC = "60000"
+MALLOC_ARENA_MAX = "2"
+MALLOC_TRIM_THRESHOLD_ = "134217728"
+NCCL_BUFFSIZE = "4194304"
+NCCL_NVLS_ENABLE = "0"
+NCCL_SHM_DISABLE = "1"
+NCCL_NET_GDR_LEVEL = "PHB"
+NCCL_P2P_LEVEL = "SYS"
+
+[procedure]
+kind = "train"
+validation = "../validation/memory_trace.py"
