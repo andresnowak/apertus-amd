@@ -301,6 +301,28 @@ def record_environment(output: Path, rank: int, node: int, env: dict) -> None:
                 "SLURM_LOCALID", "ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"}}})
 
 
+def record_buddyinfo(output: Path, rank: int, node: int, *, local_rank: int) -> None:
+    """Record one best-effort snapshot of node-wide free page blocks at startup."""
+    if local_rank != 0:
+        return
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    header = f"# rank {rank} node {node} host {socket.gethostname()} at {stamp}\n"
+    try:
+        body = Path("/proc/buddyinfo").read_text()
+    except InterruptedError:
+        raise  # Preserve cancellation from the runtime signal handler.
+    except OSError as error:
+        body = f"# unavailable: {error}\n"
+    path = output / f"buddyinfo-{rank}.txt"
+    try:
+        with path.open("x") as stream:
+            stream.write(header + body)
+    except InterruptedError:
+        raise
+    except OSError as error:
+        print(f"apertus: could not record {path.name}: {error}", file=sys.stderr, flush=True)
+
+
 def native_command(settings: dict, output: Path, index: int, rank: int, env: dict) -> None:
     """Run one image executable; the host collects evidence even if MPI aborts this step."""
     command = settings["procedure"]["commands"][index]
@@ -559,6 +581,7 @@ def main() -> None:
             raise ValueError("Slurm task count differs from planned layout")
         if settings["launch"]["job_id"] and os.environ["SLURM_JOB_ID"] != settings["launch"]["job_id"]:
             raise ValueError("allocation differs from selected job")
+        record_buddyinfo(output, rank, node, local_rank=local)
         native_command(settings, output, index, rank, env)
         return
     ranks_per_node = settings["resources"]["gpus_per_node"]
@@ -588,6 +611,7 @@ def main() -> None:
         trace("environment_write_begin")
         record_environment(output, rank, node, env)
         trace("environment_write_end")
+        record_buddyinfo(output, rank, node, local_rank=local)
         try:
             with preserve_affinity(affinity) as initial_affinity:
                 trace("torch_import_begin")
