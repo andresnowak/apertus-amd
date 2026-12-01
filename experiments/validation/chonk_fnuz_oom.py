@@ -68,11 +68,33 @@ TIMING_CACHE_WARM = "chonk-native-fnuz-cache-warm-i910bfcf936d3"
 UPDATE2_TRACE = "chonk-native-fnuz-update2-trace-i910bfcf936d3"
 UPDATE2_REBALANCE = "chonk-native-fnuz-update2-rebalance-i910bfcf936d3"
 UPDATE2_PP0_RELIEF = "chonk-native-fnuz-update2-pp0-relief-i910bfcf936d3"
+UPDATE2_EAGER = "chonk-native-fnuz-update2-eager-i910bfcf936d3"
+UPDATE2_EAGER_SEED = "chonk-native-fnuz-update2-eager-seed-i910bfcf936d3"
+UPDATE2_EAGER_COLD = "chonk-native-fnuz-update2-eager-cold-i910bfcf936d3"
+EAGER_PERFORMANCE = "chonk-native-fnuz-eager-performance-i910bfcf936d3"
+EAGER_TRAINING_PROFILES = (UPDATE2_EAGER, UPDATE2_EAGER_SEED, UPDATE2_EAGER_COLD, EAGER_PERFORMANCE)
+EAGER_PERFORMANCE_STEPS = 60
+EAGER_PERFORMANCE_TIMEOUT = 41_400
+EAGER_PERFORMANCE_TIME = "12:00:00"
+PERFORMANCE_WINDOWS = ((11, 26), (45, 60))
+UPDATE2_EAGER_FLAG = "--eager-nccl-init"
+UPDATE2_EAGER_SOURCE = "0aa4b4f0546bbc7e3231681772ae43871ac6a9dd"
+UPDATE2_EAGER_SNAPSHOT = (
+    "c02a22a0e560766f4429524ee1acccbaf77c4d3d",
+    "c0da5e99c0e8008ab266405399822e209626e4ba044fe9091aecdfee07e0790e",
+    "eb8b9b83ee589a78ef6cb4aa3b6967aeabe16848de00f8bf643dc9c36c637e59",
+)
+# Verified immutable compiler cache published by job 771588.
+UPDATE2_EAGER_GENERATION = "c8c6a9da570a0897de638e795da0a4f8bf82fd5a48939b4134a6c30c27562362"
+UPDATE2_EAGER_PAYLOAD = "8869f6f633c135f8cc0e9d817bf2d5230eaf3cde09831433d01a8620c082257f"
 UPDATE2_REBALANCED_LAYOUT = "Ettt|ttttt|tttttt|ttttt|tttttt|ttttt|tttttt|ttttttL"
 UPDATE2_PP0_RELIEF_LAYOUT = "Ettt|ttttt|tttttt|ttttt|ttttt|tttttt|tttttt|ttttttL"
 UPDATE2_LAYOUT_OVERRIDES = {
     UPDATE2_REBALANCE: UPDATE2_REBALANCED_LAYOUT,
     UPDATE2_PP0_RELIEF: UPDATE2_PP0_RELIEF_LAYOUT,
+    UPDATE2_EAGER: UPDATE2_PP0_RELIEF_LAYOUT,
+    UPDATE2_EAGER_SEED: UPDATE2_PP0_RELIEF_LAYOUT,
+    UPDATE2_EAGER_COLD: UPDATE2_PP0_RELIEF_LAYOUT,
 }
 UPDATE2_DIAGNOSTICS = (UPDATE2_TRACE, *UPDATE2_LAYOUT_OVERRIDES)
 UPDATE2_MATCHED_HOSTS = (
@@ -656,7 +678,9 @@ def verify_ck_prewarm_inputs(settings, rank, env):
     if (settings["image"]["sha256"] != CK_IMAGE or not settings.get("registry_image_path")
             or settings["scratch_root"] != scratch
              or (settings["cache"]["mode"] != "cold" and not timing_screen_profile(settings))
-            or settings["procedure"]["timeout"] != 2700 or settings["cache"]["timeout"] != 300
+             or settings["procedure"]["timeout"] != (
+                 EAGER_PERFORMANCE_TIMEOUT if settings.get("experiment") == EAGER_PERFORMANCE else 2700)
+             or settings["cache"]["timeout"] != 300
             or settings["resources"]["nodes"] != WORLD // 4 or settings["resources"]["gpus_per_node"] != 4
             or rank % 4 != local or rank // 4 != int(env["SLURM_NODEID"])
             or xdg.name != "xdg" or xdg.parent.name != f"cache-{rank}"
@@ -4179,7 +4203,7 @@ def wrap_pp1_kda_backward(original, completion, evidence):
 def timing_screen_profile(frozen):
     """Pin the accepted one-update workload except for timing-only settings and length."""
     name = frozen.get("experiment")
-    if name not in (TIMING_SCREEN, TIMING_CACHE_SEED, TIMING_CACHE_WARM, *UPDATE2_DIAGNOSTICS):
+    if name not in (TIMING_SCREEN, TIMING_CACHE_SEED, TIMING_CACHE_WARM, EAGER_PERFORMANCE, *UPDATE2_DIAGNOSTICS):
         return False
 
     def digest(value):
@@ -4187,41 +4211,61 @@ def timing_screen_profile(frozen):
 
     args = frozen["args"].copy()
     diagnostic = name in UPDATE2_DIAGNOSTICS
-    steps = 2 if diagnostic else 1 if name == TIMING_CACHE_SEED else TIMING_SCREEN_STEPS
-    mode = "warm" if name == TIMING_CACHE_WARM or diagnostic else "cold"
-    kind = "probe" if name == TIMING_SCREEN else "cache_probe"
+    eager = name in EAGER_TRAINING_PROFILES
+    performance = name == EAGER_PERFORMANCE
+    seed = name in (TIMING_CACHE_SEED, UPDATE2_EAGER_SEED)
+    steps = EAGER_PERFORMANCE_STEPS if performance else 1 if seed else 2 if diagnostic else TIMING_SCREEN_STEPS
+    warm = name in (TIMING_CACHE_WARM, EAGER_PERFORMANCE) or (diagnostic and not seed and name != UPDATE2_EAGER_COLD)
+    mode = "warm" if warm else "cold"
+    kind = "probe" if name in (TIMING_SCREEN, UPDATE2_EAGER_COLD) else "cache_probe"
+    generation = frozen["cache"].get("generation")
+    source_commit = UPDATE2_EAGER_SOURCE if eager else POST_COMBINE_SOURCE
+    snapshot = UPDATE2_EAGER_SNAPSHOT if eager else (POST_COMBINE_TREE, POST_COMBINE_ARCHIVE, POST_COMBINE_MANIFEST)
     resources = {TIMING_SCREEN_RESOURCES}
     if name == TIMING_CACHE_WARM:
         resources.add(TIMING_WARM_REPEAT_RESOURCES)
-    if diagnostic:
+    launch_resources = frozen["resources"]
+    if performance:
+        if launch_resources.get("time") != EAGER_PERFORMANCE_TIME:
+            raise ValueError("unexpected performance allocation bound")
+        launch_resources = launch_resources | {"time": "01:00:00"}
+    if diagnostic or performance:
         resources = {UPDATE2_MATCHED_RESOURCES}
+    if eager:
+        if args.count(UPDATE2_EAGER_FLAG) != 1:
+            raise ValueError("expected exactly one eager NCCL flag")
+        args.remove(UPDATE2_EAGER_FLAG)
     if args.count("--train-iters") != 1 or option(args, "--train-iters") != str(steps):
         raise ValueError("unexpected timing screen update count")
     args[args.index("--train-iters") + 1] = "1"
-    if name in UPDATE2_LAYOUT_OVERRIDES:
+    layout = UPDATE2_PP0_RELIEF_LAYOUT if performance else UPDATE2_LAYOUT_OVERRIDES.get(name)
+    if layout is not None:
         flag = "--pipeline-model-parallel-layout"
-        if args.count(flag) != 1 or option(args, flag) != UPDATE2_LAYOUT_OVERRIDES[name]:
+        if args.count(flag) != 1 or option(args, flag) != layout:
             raise ValueError(f"unexpected update-2 pipeline layout for {name}")
         args[args.index(flag) + 1] = FULL_LAYOUT
     p = frozen["procedure"]
-    expected = dict(kind=kind, timeout=2700, gpu_identity_timeout=600, startup_trace=True,
+    expected = dict(kind=kind, timeout=EAGER_PERFORMANCE_TIMEOUT if performance else 2700,
+                    gpu_identity_timeout=600, startup_trace=True,
                     validation="../validation/chonk_fnuz_oom.py", auxiliary_source=KDA_RELEASE)
     if diagnostic:
         expected.update(memory_telemetry=True, scratch_telemetry=True)
     if (digest(args) != POST_COMBINE_ARGS or digest(frozen["environment"]) != TIMING_SCREEN_ENV
-            or digest(frozen["resources"]) not in resources
-            or frozen["source"]["commit"] != POST_COMBINE_SOURCE
+            or digest(launch_resources) not in resources
+            or frozen["source"]["commit"] != source_commit
             or frozen["entrypoint"] != "pretrain_gpt.py"
             or frozen["prepare"] != [["make", "-C", "megatron/core/datasets"]]
             or frozen["image"]["sha256"] != CK_IMAGE
             or frozen["cache"]["mode"] != mode or frozen["scratch_root"] != "/dev/shm/apertus-amd"
-            or (mode == "warm" and not re.fullmatch(r"[0-9a-f]{64}", frozen["cache"].get("generation", "")))
-            or (diagnostic and frozen["cache"].get("generation") != UPDATE2_TRACE_GENERATION)
+            or (mode == "warm" and not re.fullmatch(r"[0-9a-f]{64}", generation or ""))
+            or (diagnostic and not eager and generation != UPDATE2_TRACE_GENERATION)
+            or (name in (UPDATE2_EAGER, EAGER_PERFORMANCE) and generation != UPDATE2_EAGER_GENERATION)
+            or (mode == "cold" and "generation" in frozen["cache"])
             or {k: v for k, v in p.items() if k != "launch_blocked"} != expected
             or phases(frozen, Path("/apertus/output")) != [
                 dict(name="probe", output="/apertus/output", extra_args=[])]
             or tuple(frozen["source_snapshot"][k] for k in ("tree", "sha256", "manifest_sha256"))
-            != (POST_COMBINE_TREE, POST_COMBINE_ARCHIVE, POST_COMBINE_MANIFEST)):
+            != snapshot):
         raise ValueError("unexpected full-layout timing screen inputs")
     return True
 
@@ -4369,10 +4413,13 @@ class Update2Trace:
 
 def run_timing_screen(output, source, entrypoint, argv, frozen):
     """Keep only startup identity and a host-only update counter in the timing child."""
+    eager = frozen["experiment"] in EAGER_TRAINING_PROFILES
+    manifest = UPDATE2_EAGER_SNAPSHOT[2] if eager else POST_COMBINE_MANIFEST
     if (argv != frozen["args"] or entrypoint != frozen["entrypoint"]
             or any(os.environ.get(k) != v for k, v in frozen["environment"].items())
+            or (eager and "APERTUS_GPU_MEM_CAP_GIB" in os.environ)
             or int(os.environ["WORLD_SIZE"]) != WORLD
-            or sha256(Path("/apertus/source/manifest.json")) != POST_COMBINE_MANIFEST):
+            or sha256(Path("/apertus/source/manifest.json")) != manifest):
         raise ValueError("live and frozen timing screen inputs disagree")
     rank = int(os.environ["RANK"])
     steps = int(option(argv, "--train-iters"))
@@ -4468,14 +4515,42 @@ def timing_screen_samples(text, steps=TIMING_SCREEN_STEPS):
     return rows
 
 
+def performance_windows(rows):
+    """Summarize the two preselected windows without removing slow updates."""
+    if [row["update"] for row in rows] != list(range(1, EAGER_PERFORMANCE_STEPS + 1)):
+        raise ValueError("performance windows require all 60 samples in order")
+
+    def summarize(values):
+        return dict(min=min(values), max=max(values), median=median(values), mean=mean(values))
+
+    result = {}
+    for first, last in PERFORMANCE_WINDOWS:
+        window = rows[first - 1:last]
+        seconds = [row["seconds"] for row in window]
+        rates = [row["tokens_per_second_per_gpu"] for row in window]
+        result[f"{first}-{last}"] = dict(
+            updates=len(window), seconds_per_update=summarize(seconds), tokens_per_second_per_gpu=summarize(rates),
+            aggregate_tokens_per_second_per_gpu=len(window) * (BATCH * SEQ // WORLD) / sum(seconds),
+        )
+    return result
+
+
 def check_timing_screen(run):
-    """Report cold startup and within-run timing without claiming portable cache reuse."""
+    """Verify update evidence and any requested portable cache hydration."""
     output = run / "output"
     frozen = json.loads((run / "resolved.json").read_text())
     steps = int(option(frozen["args"], "--train-iters"))
     generation = frozen["cache"].get("generation")
     diagnostic = frozen["experiment"] in UPDATE2_DIAGNOSTICS
-    scope = "two-update fault trace; not throughput" if diagnostic else "checkpoint-free timing screen"
+    performance = frozen["experiment"] == EAGER_PERFORMANCE
+    if performance:
+        scope = "first unprofiled 60-update warm measurement; repeat required for qualification"
+    elif frozen["experiment"] == UPDATE2_EAGER_SEED:
+        scope = "one-update cold eager cache seed; not warm reuse"
+    else:
+        scope = "two-update fault trace; not throughput" if diagnostic else "checkpoint-free timing screen"
+    boundaries = [(event, update) for update in range(1, steps + 1)
+                  for event in ("update_enter", "update_return")]
     result = dict(status="failed", scope=scope, cache_mode=frozen["cache"]["mode"])
     try:
         handoffs = [ck_handoff(json.loads((output / f"ck-prewarm-node-{node}.json").read_text()), node)
@@ -4485,6 +4560,13 @@ def check_timing_screen(run):
             raise ValueError("unexpected checkpoint output")
         if sha256(run / "auxiliary.py") != KDA_RELEASE["sha256"]:
             raise ValueError("retained KDA module bytes changed")
+        if frozen["experiment"] in EAGER_TRAINING_PROFILES:
+            if "> requesting eager NCCL initialization with a bound GPU" not in (
+                output / "rank-0.log"
+            ).read_text(errors="replace"):
+                raise ValueError("missing eager NCCL startup evidence")
+            if any(not (output / f"buddyinfo-{rank}.txt").stat().st_size for rank in range(0, WORLD, 4)):
+                raise ValueError("missing node startup telemetry")
         hydrated = []
         for rank in range(WORLD):
             receipt = json.loads((output / f"timing-screen-rank-{rank}.json").read_text())
@@ -4500,12 +4582,14 @@ def check_timing_screen(run):
                          (output / f"update2-progress-rank-{rank}.jsonl").read_text().splitlines()]
                 if ([(row["event"], row["update"]) for row in trace
                      if row["event"] in {"update_enter", "update_return"}]
-                        != [("update_enter", 1), ("update_return", 1), ("update_enter", 2), ("update_return", 2)]
-                        or not (output / f"host-memory-rank-{rank}.jsonl").stat().st_size):
-                    raise ValueError(f"missing two-update boundary or host telemetry evidence on rank {rank}")
+                         != boundaries
+                         or not (output / f"host-memory-rank-{rank}.jsonl").stat().st_size):
+                    raise ValueError(f"missing update boundary or host telemetry evidence on rank {rank}")
             if generation:
                 row = json.loads((output / f"cache-hydration-rank-{rank}.json").read_text())
                 if (row.pop("rank") != rank or row["generation"] != generation
+                        or ((performance or frozen["experiment"] == UPDATE2_EAGER)
+                            and row["sha256"] != UPDATE2_EAGER_PAYLOAD)
                         or min(row["payload_bytes"], row["files"], row["triton_objects"]) <= 0):
                     raise ValueError(f"rank {rank} lacks verified warm cache hydration")
                 hydrated.append(row)
@@ -4514,6 +4598,8 @@ def check_timing_screen(run):
                 raise ValueError("ranks hydrated different cache payloads")
             result["cache_hydration"] = dict(hydrated[0], ranks=len(hydrated))
         rows = timing_screen_samples(text, steps)  # Megatron logs iterations on the last rank.
+        if performance:
+            result["performance_windows"] = performance_windows(rows)
         later = [row["seconds"] for row in rows[1:]]
         if later:
             result["later_seconds"] = dict(min=min(later), max=max(later), median=median(later), mean=mean(later))

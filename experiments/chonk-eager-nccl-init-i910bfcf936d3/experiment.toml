@@ -1,0 +1,35 @@
+# Startup component only: no model, training update, checkpoint, or shared cache.
+nodes = 2
+entrypoint = "pretrain_gpt.py"
+args = ["eager-nccl", "--eager-nccl-init"]
+
+[source]
+repository = "git@github.com:boeschf/Megatron-LM-MoE.git"
+commit = "0aa4b4f0546bbc7e3231681772ae43871ac6a9dd"
+excluded_submodules = ["_research"]
+
+[image]
+store = "apertus-amd-images"
+sha256 = "910bfcf936d3f7a1dfd17dc560481cfeff6c5d9a7f5619c14f43b17348a28490"
+
+[environment]
+NCCL_DEBUG = "INFO"
+NCCL_P2P_DISABLE = "0"
+NCCL_RUNTIME_CONNECT = "0"
+NCCL_CROSS_NIC = "0"
+NCCL_PXN_DISABLE = "1"
+NCCL_NET_GDR_LEVEL = "PHB"
+NCCL_NET_FORCE_FLUSH = "1"
+NCCL_P2P_LEVEL = "SYS"
+OFI_NCCL_PROTOCOL = "SENDRECV"
+HSA_ENABLE_IPC_MODE_LEGACY = "1"
+TORCH_NCCL_ASYNC_ERROR_HANDLING = "1"
+PYTORCH_HIP_ALLOC_CONF = "expandable_segments:True"
+
+[procedure]
+kind = "probe"
+gpu_identity_timeout = 600
+startup_trace = true
+timeout = 300
+validation = "../validation/chonk_startup_components.py"
+launch_blocked = "Eager NCCL startup component requires exact one-shot approval."
