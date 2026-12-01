@@ -500,9 +500,18 @@ def trace_training(output: Path, source: Path, entrypoint: str, args: list[str])
                 next_cache = 0
                 while True:
                     now = time.monotonic()
-                    value = snapshot(torch, device, groups, include_cache=now >= next_cache)
-                    if now >= next_cache:
-                        next_cache = now + 60
+                    include_cache = now >= next_cache
+                    try:
+                        value = snapshot(torch, device, groups, include_cache=include_cache)
+                    except InterruptedError:
+                        raise
+                    except Exception as error:
+                        # Keep sampling, but retain the gap so incomplete telemetry cannot pass.
+                        value = {'time': time.time(), 'sample_error': repr(error)}
+                        failures.append(value['sample_error'])
+                    else:
+                        if include_cache:
+                            next_cache = now + 60
                     stream.write(json.dumps(value) + '\n')
                     if stop.wait(10):
                         break
