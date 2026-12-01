@@ -62,6 +62,19 @@ Keep checkpoint loading and real-data runs separate from mock-data throughput co
 For the extended KDA baseline, run two 60-update warm-cache repetitions and report both updates 11–26 and the preselected 45–60 window.
 The extension follows timing drift in the initial 26-update run; apply the same duration and windows to subsequent optimization comparisons.
 
+### Native FNUZ warm-cache baseline (2026-12-01)
+
+[Job `771648`](../artifacts/experiment-data/runs/chonk-native-fnuz-eager-performance-i910bfcf936d3/20261201T181812Z-8710e213/) measured unprofiled, full-geometry KDA Chonk on 64 MI300A GPUs across 16 Beverin nodes, with S4096/MBS2/GBS4096, the PP0-relief layout, eager NCCL enabled, and the allocator cap off.
+It used signed Megatron `0aa4b4f0546b`, image `910bfcf936d3`, and the read-only warm generation `c8c6a9da570a` from seed job `771588`, with no checkpoint I/O or cache publication.
+
+| Update window | Samples | Aggregate tokens/s/GPU | Mean s/update | Median s/update | Min–max s/update |
+|---|---:|---:|---:|---:|---:|
+| 11–26 | 16 | **363.62** | 720.93 | 727.68 | 549.24–813.00 |
+
+Aggregate throughput is total tokens per GPU divided by total measured update time, with no samples dropped.
+The [retained iteration log](../artifacts/experiment-data/runs/chonk-native-fnuz-eager-performance-i910bfcf936d3/20261201T181812Z-8710e213/output/rank-63.log) contains 26 finite, unskipped updates before user-requested cancellation at 23:22:33 UTC after 5:04:14.
+This is an early-window baseline from one run; the 45–60 window and a matched repeat were not measured.
+
 ### Architecture and kernel constraints
 
 For source `1072583a9632`, unchanged KDA Chonk requires TP1 on both AMD and NVIDIA.
