@@ -142,6 +142,11 @@ Cache mode defaults to `auto`: restore a compatible generation if available, oth
 New compiler keys are added to the cache, while existing complete objects win if independent builds differ.
 Compatibility includes image, source, GPU target, and configured environment/preparation; different tensor sizes can add new specializations in the same namespace.
 
+A validated, bounded `cache_probe` runs without checkpoint I/O.
+Its explicit cold mode publishes after all training children have exited and validation passes.
+Its warm mode requires `--cache-generation` with a specific compatible immutable generation, verifies each rank's private hydration, and mounts the shared cache read-only.
+The cache-probe compatibility identity also includes the entry point and any pinned auxiliary source.
+
 To compare cold and warm numerical results, run the same restart experiment twice, then pass the successful cold run directory to the warm invocation:
 
 ```bash

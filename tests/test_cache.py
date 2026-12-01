@@ -48,7 +48,7 @@ def test_rank_contributions_relocate_to_private_copies_and_pinned_generation(tmp
     assert selection != second["generation"]
     for rank, staged in enumerate((node0, node0, node1, node1)):
         live = tmp_path / f"private-{rank}"
-        assert cache.restore(staged, live, max_bytes=LIMIT)["generation"] == selection
+        assert cache.restore(staged, live, max_bytes=LIMIT, verify_private=True)["generation"] == selection
         assert {p.name for p in (live / "triton").iterdir()} == {"A" * 32, "B" * 32}
         for group in live.glob("triton/*/__grp__*.json"):
             for name, pointer in json.loads(group.read_text())["child_paths"].items():
@@ -58,6 +58,25 @@ def test_rank_contributions_relocate_to_private_copies_and_pinned_generation(tmp
         captured = cache.capture(live, tmp_path / f"recapture-{rank}", max_bytes=LIMIT)
         assert cache.objects(captured["files"]) == cache.objects(first["files"])
         (live / "triton" / ("A" * 32) / "kernel.hsaco").write_bytes(b"private mutation")
+
+
+def test_strict_restore_rejects_corrupt_private_write(tmp_path, monkeypatch):
+    root, staged, live = (tmp_path / name for name in ("store", "stage", "private"))
+    publish(root, [bundle(tmp_path, "seed", {"A": b"binary"})])
+    cache.stage(root, {}, staged, max_bytes=LIMIT)
+    original = cache.shutil.copyfileobj
+
+    def copy(source, target):
+        if target.name.endswith(".hsaco"):
+            target.write(b"damage")
+        else:
+            original(source, target)
+
+    monkeypatch.setattr(cache.shutil, "copyfileobj", copy)
+    with pytest.raises(ValueError, match="private cache hydration mismatch"):
+        cache.restore(staged, live, max_bytes=LIMIT, verify_private=True)
+    assert not live.exists()
+    cache.verify(staged, json.loads((staged / "manifest.json").read_text()), max_bytes=LIMIT)
 
 
 def test_existing_objects_win_for_cold_and_stale_producers_with_new_additions(tmp_path):

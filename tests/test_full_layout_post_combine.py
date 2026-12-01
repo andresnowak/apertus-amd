@@ -1,16 +1,21 @@
 """CPU contracts for the signed full-layout replay diagnostic."""
 
+import ast
+from contextlib import contextmanager
 from copy import deepcopy
 import json
 from pathlib import Path
 from queue import Queue
 import runpy
+import tarfile
 from types import SimpleNamespace
 
 import pytest
 
+from apertus_amd.artifacts import sha256
 from apertus_amd.cli import plan
-from apertus_amd.runs import run
+from apertus_amd.config import option, resolve
+from apertus_amd.runs import edf, run
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,6 +45,351 @@ def test_guard_and_baseline_match():
     assert V["post_combine_profile"](base) is False
     with pytest.raises(ValueError, match="launch blocked"):
         run(p)
+
+
+def timing_screen_plan():
+    p = planned("timing-screen", exclude="nid002450,nid002932,nid002966,nid002968")
+    p["source_snapshot"] = frozen()["source_snapshot"]
+    return p
+
+
+def test_timing_screen_has_no_checkpoint_or_profiling_and_keeps_training_recipe():
+    p = timing_screen_plan()
+    base = planned(exclude=p["resources"]["exclude"])
+    args = base["args"].copy()
+    args[args.index("--train-iters") + 1] = "4"
+    assert p["args"] == args
+    assert p["environment"] == {k: v for k, v in base["environment"].items()
+                                if k != "APERTUS_COMPILE_TRACE"}
+    assert p["resources"] == base["resources"]
+    assert p["phases"] == [dict(name="probe", output="/apertus/output", extra_args=[])]
+    assert V["timing_screen_profile"](p)
+    assert V["timing_screen_profile"]({k: v for k, v in p.items() if k != "phases"})
+    with pytest.raises(ValueError, match="launch blocked"):
+        run(p)
+    for r in range(64):
+        local, node = r % 4, r // 4
+        assert V["verify_ck_prewarm_inputs"](p, r, dict(
+            LOCAL_RANK=str(local), SLURM_NODEID=str(node),
+            XDG_CACHE_HOME=f"/dev/shm/apertus-amd/review-{node}/probe/cache-{r}/xdg",
+        ))[0] == local
+
+
+def test_cache_seed_matches_cold_screen_except_for_length_and_cache_policy(tmp_path):
+    cold = planned("cache-seed", exclude=timing_screen_plan()["resources"]["exclude"])
+    cold["source_snapshot"] = dict(frozen()["source_snapshot"], directory=str(tmp_path / "source"))
+    assert V["timing_screen_profile"](cold)
+    screen = timing_screen_plan()
+    assert cold["args"] == frozen()["args"]
+    for key in ("phases", "source", "image", "environment", "resources"):
+        assert cold[key] == screen[key]
+    assert "/apertus/cache:ro" not in edf(cold, tmp_path)
+    with pytest.raises(ValueError, match="launch blocked"):
+        run(cold)
+    path = ROOT / "experiments" / V["TIMING_CACHE_SEED"]
+    with pytest.raises(ValueError, match="exact cache generation"):
+        resolve(path, site=ROOT / "config.toml", submit=True, cache_mode="warm")
+    warm = resolve(path, site=ROOT / "config.toml", submit=True, cache_mode="warm", cache_generation="a" * 64)
+    warm["source_snapshot"] = cold["source_snapshot"]
+    assert "/apertus/cache:ro" in edf(warm, tmp_path)
+    with pytest.raises(ValueError, match="timing screen inputs"):
+        V["timing_screen_profile"](warm)
+    recipe = tmp_path / "bad-cache-probe" / "experiment.toml"
+    recipe.parent.mkdir()
+    recipe.write_text((path / "experiment.toml").read_text().replace(
+        "../validation/chonk_fnuz_oom.py", str(ROOT / "experiments/validation/chonk_fnuz_oom.py")
+    ).replace('  "--num-layers"', '  "--save-interval", "1", "--num-layers"'))
+    with pytest.raises(ValueError, match="procedure owns these arguments"):
+        resolve(recipe, site=ROOT / "config.toml", submit=True, cache_mode="cold")
+
+
+def test_warm_repeat_admits_only_the_reviewed_placement_change():
+    v = V["timing_screen_profile"]
+    exclusions = timing_screen_plan()["resources"]["exclude"]
+    retry_exclusions = exclusions.replace("nid002450,", "nid002450,nid002926,")
+    path = ROOT / "experiments" / V["TIMING_CACHE_WARM"]
+    settings = dict(site=ROOT / "config.toml", submit=True, gpus_per_node=4, cpus_per_task=48,
+                    cpu_bind="map_ldom:0,1,2,3", time="01:00:00", cache_image=True, reservation="cscs",
+                    cache_mode="warm", cache_generation="a" * 64)
+    original = resolve(path, exclude=exclusions, **settings)
+    repeat = resolve(path, exclude=retry_exclusions, **settings)
+    original["source_snapshot"] = repeat["source_snapshot"] = frozen()["source_snapshot"]
+    assert v(original) and v(repeat)
+    assert repeat == original | {"resources": original["resources"] | {"exclude": retry_exclusions}}
+    with pytest.raises(ValueError, match="launch blocked"):
+        run(repeat)
+    for bogus in ("nid002926", retry_exclusions + ",nid002930"):
+        with pytest.raises(ValueError, match="timing screen inputs"):
+            v(repeat | {"resources": repeat["resources"] | {"exclude": bogus}})
+    seed = planned("cache-seed", exclude=retry_exclusions)
+    seed["source_snapshot"] = repeat["source_snapshot"]
+    with pytest.raises(ValueError, match="timing screen inputs"):
+        v(seed)
+
+
+def update2_plan(name):
+    path = ROOT / "experiments" / name
+    p = resolve(path, site=ROOT / "config.toml", submit=True, gpus_per_node=4, cpus_per_task=48,
+                cpu_bind="map_ldom:0,1,2,3", time="01:00:00", cache_image=True, reservation="cscs",
+                cache_mode="warm", cache_generation=V["UPDATE2_TRACE_GENERATION"],
+                nodelist=V["UPDATE2_MATCHED_HOSTS"],
+                exclude="nid002450,nid002926,nid002932,nid002966,nid002968")
+    p["source_snapshot"] = frozen()["source_snapshot"]
+    return p
+
+
+@pytest.mark.parametrize("name", V["UPDATE2_DIAGNOSTICS"])
+def test_update2_trace_pins_generation_and_measurement_only_recipe(name, tmp_path):
+    p = update2_plan(name)
+    assert V["timing_screen_profile"](p)
+    assert p["procedure"]["memory_telemetry"] and p["procedure"]["scratch_telemetry"]
+    p["source_snapshot"]["directory"] = str(tmp_path / "source")
+    assert "/apertus/cache:ro" in edf(p, tmp_path)
+    with pytest.raises(ValueError, match="launch blocked"):
+        run(p)
+    for mutate in (
+        lambda data: data["cache"].update(generation="a" * 64),
+        lambda data: data["procedure"].update(checkpoint=True),
+        lambda data: data["procedure"].pop("scratch_telemetry"),
+        lambda data: data["args"].append("--profile"),
+        lambda data: data["resources"].pop("nodelist"),
+    ):
+        changed = deepcopy(p)
+        mutate(changed)
+        with pytest.raises(ValueError, match="timing screen inputs"):
+            V["timing_screen_profile"](changed)
+
+
+@pytest.mark.parametrize(("reference", "name", "layout"), [
+    (V["UPDATE2_TRACE"], V["UPDATE2_REBALANCE"], "Ettt|ttttt|tttttt|ttttt|tttttt|ttttt|tttttt|ttttttL"),
+    (V["UPDATE2_REBALANCE"], V["UPDATE2_PP0_RELIEF"], "Ettt|ttttt|tttttt|ttttt|ttttt|tttttt|tttttt|ttttttL"),
+])
+def test_update2_recipes_differ_only_in_pipeline_layout(reference, name, layout):
+    base, candidate = map(update2_plan, (reference, name))
+    flag = "--pipeline-model-parallel-layout"
+    args = base["args"].copy()
+    slot = args.index(flag) + 1
+    args[slot] = layout
+    assert candidate["args"] == args
+    for key in base.keys() | candidate.keys():
+        if key not in {"args", "experiment", "procedure"}:
+            assert base[key] == candidate[key], key
+    assert {k: v for k, v in base["procedure"].items() if k != "launch_blocked"} == {
+        k: v for k, v in candidate["procedure"].items() if k != "launch_blocked"}
+    other_layouts = set(V["UPDATE2_LAYOUT_OVERRIDES"].values()) | {V["FULL_LAYOUT"]}
+    for wrong in other_layouts - {layout}:
+        args = candidate["args"].copy()
+        args[slot] = wrong
+        with pytest.raises(ValueError, match="unexpected update-2 pipeline layout"):
+            V["timing_screen_profile"](candidate | {"args": args})
+
+
+def test_update2_pp0_relief_moves_only_layer_25_in_signed_pipeline_parser():
+    archive = ROOT / "artifacts/experiment-data/sources" / V["POST_COMBINE_SOURCE"] / "source.tar"
+    if not archive.is_file():
+        pytest.skip("retained signed archive unavailable")
+    assert sha256(archive) == V["POST_COMBINE_ARCHIVE"]
+    with tarfile.open(archive) as source:
+        prefix = "megatron/core/transformer/"
+        enums = source.extractfile(prefix + "enums.py").read()
+        parser = ast.parse(source.extractfile(prefix + "pipeline_parallel_layer_layout.py").read())
+    # Use the archived parser and enum, replacing only Megatron's imports with CPU stand-ins.
+    parser.body = [n for n in parser.body
+                   if not (isinstance(n, ast.ImportFrom) and n.module.startswith("megatron."))]
+    scope = {"parallel_state": SimpleNamespace(get_virtual_pipeline_model_parallel_world_size=lambda: 2)}
+    exec(compile(enums, "<signed-layer-enums>", "exec"), scope)
+    exec(compile(parser, "<signed-pipeline-parser>", "exec"), scope)
+    layer_type = scope["LayerType"]
+
+    def placement(name):
+        args = update2_plan(name)["args"]
+        pp = int(option(args, "--pipeline-model-parallel-size"))
+        layers = int(option(args, "--num-layers"))
+        layout = scope["PipelineParallelLayerLayout"](option(args, "--pipeline-model-parallel-layout"), pp)
+        layout.validate_layer_layout(layers, None)
+        assert pp == 4 and layout.virtual_pipeline_model_parallel_size == 2
+        assert layout.layout[0][0][0] == layer_type.embedding
+        assert layout.layout[3][1][-1] == layer_type.loss
+        owners = [(layer + 1, (stage, chunk))
+                  for chunk in range(2) for stage in range(pp)
+                  for layer in layout.get_layer_id_list(pp_rank=stage, vp_stage=chunk)]
+        assert [layer for layer, _ in owners] == list(range(1, 43))
+        return dict(owners)
+
+    before, after = map(placement, (V["UPDATE2_REBALANCE"], V["UPDATE2_PP0_RELIEF"]))
+    assert [(layer, owner, after[layer]) for layer, owner in before.items() if owner != after[layer]] == [
+        (25, (0, 1), (1, 1))]
+
+
+def test_update2_wrapper_binds_model_config_from_signed_train_step():
+    archive = ROOT / "artifacts/experiment-data/sources" / V["POST_COMBINE_SOURCE"] / "source.tar"
+    if not archive.is_file():
+        pytest.skip("retained signed archive unavailable")
+    with tarfile.open(archive) as source:
+        tree = ast.parse(source.extractfile("megatron/training/training.py").read())
+    step = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "train_step")
+    outer_train = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "train")
+    call = next(node for node in ast.walk(outer_train) if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name) and node.func.id == "train_step")
+    # Execute only a CPU stand-in with the signed signature and call site.
+    result = (object(), False, False, False, None, object(), None, None)
+    step.body = ast.parse("return result").body
+    step.decorator_list = []
+    scope = {"result": result}
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[step], type_ignores=[])), "<signed-signature>", "exec"), scope)
+    config = SimpleNamespace(finalize_model_grads_func=lambda: None)
+    scheduler = object()
+    scope.update({arg.id: object() for arg in call.args})
+    scope.update(config=config, opt_param_scheduler=scheduler, iteration=0)
+    training = SimpleNamespace(train_step=scope["train_step"])
+    live = SimpleNamespace(save=None, load=None, train_iters=2, consumed_train_samples=0)
+    rerun = SimpleNamespace(rerun_count=0, discarded_batches=0)
+    seen = []
+
+    @contextmanager
+    def trace(update, bound_config):
+        assert bound_config is config and bound_config is not scheduler
+        assert callable(bound_config.finalize_model_grads_func)
+        seen.append(update)
+        yield
+
+    count = V["timing_update_counter"](training, lambda: live, lambda: rerun, 2, trace)
+    scope["train_step"] = training.train_step
+    assert eval(compile(ast.Expression(call), "<signed-call-site>", "eval"), scope) is result
+    assert training.train_step(*(object() for _ in range(4)), opt_param_scheduler=scheduler,
+                               config=config, forward_backward_func=object(), iteration=1) is result
+    assert count() == 2 and seen == [1, 2]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_update2_trace_preserves_static_methods_schedule_args_and_failed_boundary(fails):
+    sentinel = object()
+    records = []
+    tracer = V["Update2Trace"](63, lambda event, **row: records.append((event, row)),
+                               lambda: {"num_ooms": 0})
+
+    class Dispatch:
+        @staticmethod
+        def backward(value):
+            assert value is sentinel
+            return value
+
+    class Combine(Dispatch):
+        @staticmethod
+        def backward(value):
+            if fails:
+                raise RuntimeError("native failure")
+            return value
+
+    class Optimizer:
+        def prepare_grad_norm(self):
+            return sentinel
+
+        def step_after_grad_norm(self):
+            return sentinel
+
+    class Resident:
+        pass
+
+    def forward(self, value):
+        self._version = ((1, 2, 3),)
+        return value
+
+    Resident._forward = forward
+    Resident.drain = lambda self: sentinel
+    adapter = Resident()
+    adapter._version, adapter._pending, adapter._outstanding = ((1, 1, 3),), [], 0
+
+    def combined(**kwargs):
+        assert kwargs == {"f_virtual_microbatch_id": 4, "b_virtual_microbatch_id": 0}
+        assert adapter._forward(sentinel) is sentinel
+        assert Dispatch.backward(sentinel) is sentinel
+        return Combine.backward(sentinel)
+
+    name = "combined_1f1b_schedule_for_interleaved_pipelining"
+    schedules = SimpleNamespace(**{name: combined})
+    config = SimpleNamespace(finalize_model_grads_func=lambda: sentinel)
+    train = SimpleNamespace(logical_and_across_model_parallel_group=lambda value: value)
+    native = vars(Combine)["backward"]
+
+    def invoke():
+        with tracer.observe(2, config, train, schedules, Optimizer, Dispatch, Combine, Resident):
+            assert getattr(schedules, name)(f_virtual_microbatch_id=4, b_virtual_microbatch_id=0) is sentinel
+
+    if fails:
+        with pytest.raises(RuntimeError, match="native failure"):
+            invoke()
+    else:
+        invoke()
+    assert vars(Combine)["backward"] is native
+    assert getattr(schedules, name) is combined
+    assert tracer.active_call is None
+    events = {event: row for event, row in records}
+    assert events["resident_forward_enter"]["cached_version"] == 1
+    assert events["resident_forward_return"]["cache_changed"] is True
+    assert events["schedule_enter"]["device_allocator"]["num_ooms"] == 0
+    assert "reverse_dispatch_enter" in events
+    for event in ("reverse_dispatch_return", "schedule_return", "update_return"):
+        assert (event in events) is not fails
+
+
+@pytest.mark.parametrize("change", [
+    lambda p: p["args"].extend(["--save", "/tmp/unexpected"]),
+    lambda p: p["args"].append("--profile"),
+    lambda p: p["procedure"].update(checkpoint=True),
+    lambda p: p["procedure"].update(memory_telemetry=True),
+    lambda p: p["cache"].update(mode="warm"),
+    lambda p: p["environment"].update(NCCL_P2P_DISABLE="1"),
+    lambda p: p["resources"].update(time="01:30:00"),
+    lambda p: p["args"].extend(["--load", "/tmp/unexpected"]),
+])
+def test_timing_screen_rejects_unmatched_inputs(change):
+    p = timing_screen_plan()
+    change(p)
+    with pytest.raises(ValueError, match="unexpected full-layout timing screen"):
+        V["timing_screen_profile"](p)
+
+
+def timing_sample(i, seconds, *, skip=0, loss="12.7"):
+    return (f" iteration {i:8d}/       4 | consumed samples: {4096*i} |"
+            f" elapsed time per iteration (ms): {1000*seconds:.1f} |"
+            f" tokens per sec per GPU: {262144/seconds:.2f} | global batch size: 4096 |"
+            f" lm loss: {loss} | grad norm: 2.683 | number of skipped iterations: {skip} |"
+            " number of nan iterations: 0 |")
+
+
+def test_timing_screen_retains_slow_samples_and_rejects_bad_records():
+    lines = [timing_sample(i, s) for i, s in enumerate((893, 218, 451, 225), 1)]
+    parse = V["timing_screen_samples"]
+    assert [row["seconds"] for row in parse("\n".join(lines))] == [893, 218, 451, 225]
+    for bad in (lines[:-1], lines + lines[:1], [lines[0], lines[2], lines[1], lines[3]],
+                [lines[0], timing_sample(2, 218, skip=1), *lines[2:]],
+                [lines[0], timing_sample(2, 218, loss="nan"), *lines[2:]]):
+        with pytest.raises(ValueError, match="timing"):
+            parse("\n".join(bad))
+
+
+@pytest.mark.parametrize("failure", [None, "skip", "save", "exit", "rerun", "discard", "load"])
+def test_timing_counter_does_not_read_loss_or_change_update_result(failure):
+    rerun = SimpleNamespace(rerun_count=0, discarded_batches=0)
+    live = SimpleNamespace(train_iters=4, save=None, load="bad" if failure == "load" else None,
+                           consumed_train_samples=0)
+    result = object(), failure == "skip", failure == "save", failure == "exit", None, object(), None, None
+
+    def step():
+        rerun.rerun_count += failure == "rerun"
+        rerun.discarded_batches += failure == "discard"
+        return result
+
+    training = SimpleNamespace(train_step=step)
+    count = V["timing_update_counter"](training, lambda: live, lambda: rerun)
+    if failure:
+        with pytest.raises(ValueError, match="timing screen"):
+            training.train_step()
+        assert count() == 0
+    else:
+        assert training.train_step() is result
+        assert count() == 1
 
 
 @pytest.mark.parametrize("field", ["args", "source_snapshot", "environment", "procedure"])

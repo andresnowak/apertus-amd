@@ -269,8 +269,12 @@ def cleanup(directory: Path, owner: dict) -> None:
     shutil.rmtree(directory)
 
 
-def choose_generation(root: Path, descriptor: dict, mode: str) -> dict:
+def choose_generation(root: Path, descriptor: dict, mode: str, *, generation: str | None = None) -> dict:
     """Select once; auto misses become coordinated cold starts, warm misses fail."""
+    if generation is not None:
+        if mode != "warm" or not cache.DIGEST.fullmatch(generation):
+            raise ValueError("invalid pinned cache generation")
+        return {"generation": generation, "reason": "exact generation requested"}
     if mode == "cold":
         return {"generation": None, "reason": "cold requested"}
     try:
@@ -396,11 +400,23 @@ def complete(settings: dict, run: Path, output: Path, session: Path, *, rank: in
             if any(item["errors"] for item in gathered):
                 raise ValueError(f"rank cache capture failed: {[item['errors'] for item in gathered]}")
             bundles = [path for item in gathered for path in item["bundles"]]
-            if settings.get("procedure", {}).get("kind") == "probe":
+            kind = settings.get("procedure", {}).get("kind")
+            strict_cache = kind == "cache_probe"
+            if kind == "probe":
                 if bundles:
                     raise ValueError("probe unexpectedly supplied publishable cache bundles")
                 result["cache"]["publication"] = "not applicable (probe)"
+            elif strict_cache and settings["cache"]["mode"] == "warm":
+                if bundles or not result["cache"].get("generation"):
+                    raise ValueError("read-only warm probe requires hydration and no contributions")
+                result["cache"]["publication"] = "disabled (read-only warm probe)"
             elif bundles:
+                if strict_cache and (
+                    len(bundles) != len(gathered)
+                    or not any(name.startswith("triton/") for bundle in bundles
+                               for name in json.loads((Path(bundle) / "manifest.json").read_text())["files"])
+                ):
+                    raise ValueError("cache seed requires all rank contributions and portable Triton objects")
                 request = session / "publication-request.json"
                 write_json(request, {"root": str(run / "cache"), "descriptor": result["cache"]["descriptor"],
                                      "bundles": bundles, "max_bytes": settings["cache"]["max_gb"] * 2**30,
@@ -413,11 +429,15 @@ def complete(settings: dict, run: Path, output: Path, session: Path, *, rank: in
                       timeout=budget, session=session)
                 result["cache"].update(json.loads((session / "publication.json").read_text()))
             else:
+                if strict_cache:
+                    raise ValueError("cache seed has no portable contributions")
                 result["cache"]["publication"] = "no portable artifacts"
         except InterruptedError:
             raise
         except (OSError, ValueError, TimeoutError, subprocess.TimeoutExpired) as error:
             result["cache"].update(publication="failed", error=str(error))
+            if settings.get("procedure", {}).get("kind") == "cache_probe":
+                result["status"] = "failed"
         write_json(session / "checked.json", result)
     return wait([session / "checked.json"], session, stage_wait)[0]
 
@@ -542,7 +562,8 @@ def main() -> None:
         native_command(settings, output, index, rank, env)
         return
     ranks_per_node = settings["resources"]["gpus_per_node"]
-    probe = settings["procedure"]["kind"] == "probe"
+    probe = procedure["kind"] == "probe"
+    cache_probe = procedure["kind"] == "cache_probe"
     session = output / ".runtime"
     session.mkdir(exist_ok=True)
     timeout = settings["cache"]["timeout"]
@@ -600,6 +621,9 @@ def main() -> None:
                       "environment": settings["environment"], "prepare": settings["prepare"]}
         if probe:
             descriptor["procedure"] = "probe"
+        if cache_probe:
+            descriptor.update(procedure="cache_probe", entrypoint=settings["entrypoint"],
+                              auxiliary_source=procedure.get("auxiliary_source"))
         identity_timeout = settings["procedure"].get("gpu_identity_timeout", timeout)
         identities = exchange(session, "identity", rank, world, {"key": cache.identity(descriptor)}, identity_timeout,
                               **({"trace": trace} if startup_trace else {}))
@@ -615,7 +639,8 @@ def main() -> None:
             return  # Finalize collectively; do not select a cache or stage scratch.
         if rank == 0:
             selection = choose_generation(run / "cache", descriptor,
-                                          "cold" if probe else settings["cache"]["mode"])
+                                          "cold" if probe else settings["cache"]["mode"],
+                                          generation=settings["cache"].get("generation"))
             with socket.socket() as rendezvous:
                 rendezvous.bind(("", 0))
                 selection.update(address=socket.gethostname(), port=rendezvous.getsockname()[1])
@@ -667,7 +692,15 @@ def main() -> None:
             work.mkdir(exist_ok=True)
             source = work / "source"
             if actual == "warm":
-                cache.restore(scratch / "seed", payload, max_bytes=budget)
+                restored = cache.restore(scratch / "seed", payload, max_bytes=budget, verify_private=cache_probe)
+                if cache_probe:
+                    if (restored["generation"] != selected["generation"]
+                            or not any(name.startswith("triton/") for name in restored["files"])):
+                        raise ValueError("warm probe requires the selected portable Triton generation")
+                    write_json(directory / f"cache-hydration-rank-{rank}.json", dict(
+                        rank=rank, generation=restored["generation"], sha256=restored["sha256"],
+                        files=len(restored["files"]), payload_bytes=sum(r["size"] for r in restored["files"].values()),
+                        triton_objects=len({cache.object_key(n) for n in restored["files"] if n.startswith("triton/")})))
             else:
                 payload.mkdir()
             phase_env = dict(env, PYTHONPATH=f"{source}:/apertus/tooling")
@@ -692,16 +725,16 @@ def main() -> None:
             if rank == 0:
                 write_json(directory / "command.json", {"argv": command, "environment": {
                     k: phase_env[k] for k in {*settings['environment'], *CACHE_PATHS, "OMP_NUM_THREADS", "MAX_JOBS"}}})
-            require_affinity(initial_affinity, "probe child" if probe else "training child")
+            require_affinity(initial_affinity, "probe child" if probe or cache_probe else "training child")
             child(command, directory / f"rank-{rank}.log", cwd=source, env=phase_env,
-                  timeout=settings["procedure"]["timeout"] if probe else None, session=session,
+                  timeout=settings["procedure"]["timeout"] if probe or cache_probe else None, session=session,
                    **({"telemetry": directory / f"host-memory-rank-{rank}.jsonl",
                        "telemetry_mappings": rank in settings["procedure"].get("memory_mapping_ranks", []),
                        "telemetry_scratch": scratch if settings["procedure"].get("scratch_telemetry") else None}
                      if settings["procedure"].get("memory_telemetry") else {}))
             exchange(session, name + "-exited", rank, world, {"exited": True}, timeout)
-            if probe:
-                continue  # Diagnostic JIT artifacts are not eligible for publication.
+            if probe or (cache_probe and actual == "warm"):
+                continue  # Ordinary diagnostic and warm-probe caches are not published.
             try:
                 helpers = payload / "helpers"
                 helpers.mkdir(exist_ok=True)
@@ -709,11 +742,14 @@ def main() -> None:
                     target = helpers / binary.relative_to(source)
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(binary, target)
-                shutil.rmtree(payload / "tmp")
-                record = cache.capture(payload, work / f"bundle-{rank}", max_bytes=budget)
+                if not cache_probe:
+                    shutil.rmtree(payload / "tmp")
+                destination = session / f"contribution-{name}-{rank}"
+                bundle = destination if cache_probe else work / f"bundle-{rank}"
+                record = cache.capture(payload, bundle, max_bytes=budget, preserve_failed=cache_probe)
                 if record["files"]:
-                    destination = session / f"contribution-{name}-{rank}"
-                    shutil.copytree(work / f"bundle-{rank}", destination)
+                    if not cache_probe:
+                        shutil.copytree(bundle, destination)
                     contributions.append(str(destination))
             except InterruptedError:
                 raise

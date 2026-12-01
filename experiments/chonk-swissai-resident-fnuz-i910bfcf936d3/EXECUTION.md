@@ -4214,6 +4214,638 @@ At submission, 29 eligible `cscs` nodes were idle after exclusions and no other 
 Job `769488` was submitted once on 16 eligible `cscs` nodes and the one-shot guard was restored.
 The [frozen run](../../artifacts/experiment-data/runs/chonk-native-fnuz-sync-save-local-results-i910bfcf936d3/20261130T101641Z-22a30940/) matches the reviewed Megatron, FLA, validator, workload and topology.
 
+###### `769488` observations: finite update, pre-plan save failure
+
+All 64 ranks recorded `update_exit` after the frozen validator's finite, unskipped-update check (**grad norm 2.683389425, LM loss 12.707297325**).
+All ranks recorded checkpoint state-generation return by `10:34:12 UTC`.
+Rank 0 produced a 35,309-byte `common.pt` at `10:34:15.559 UTC`, so it reached the common-state write after save preprocessing.
+At `37:33` elapsed RCCL watchdogs reported timeouts in two existing fully parallel save metadata collectives, both before creation of the save-only Gloo group.
+Ranks 16–19 timed out in `determine_main_replica_uniform_distribution` (`exchange_utils.py:214`, PP1 DP-with-CP group, sequence 8), exchanging metadata for main-replica assignment.
+Ranks 0–15 had advanced to `determine_global_metadata` (`validation.py:484`, default world group, sequence 55), gathering metadata for validation of the resulting assignment.
+Both stacks stopped at the one-element size all-gather inside `all_gather_object`, before the corresponding object payload exchange.
+These are confirmed collective timeout locations, not evidence that RCCL, OFI, or any one rank caused the underlying stall.
+No rank reported Gloo plan-gather entry or writer setup, and no temporary or final shard, distributed metadata, or iteration tracker existed when the watchdogs fired.
+Neither the writer cap nor the local result queue was exercised at full layout.
+Rank 19 on `nid002928` was the first recorded child failure (`SIGKILL` at `10:55:57.385 UTC`), about 105 seconds after the first PP1 watchdog report.
+The other 59 supervisors outside `nid002930` recorded peer-failure teardown; the four supervisors on `nid002930` did not record a terminal sample.
+Rank 0 finalized `result.json` as failed at about `55:00` elapsed, recording the 60 available rank results and a collection deadline for the missing ranks 20–23.
+At step teardown Slurm reported **one OOM-kill event** and classified tasks 16–19 on `nid002928` as `Out Of Memory`, consistent with the late rank-19 SIGKILL there.
+The Slurm message does not identify the OOM victim by PID or establish an earlier OOM kill on `nid002930`.
+Slurm accounted the job as `FAILED` after `55:30` (exit `1:0`).
+The launcher force-terminated step `769488.0`, reporting tasks 20–23 as `Killed` and CXI service-destroy errors during teardown, not at save entry.
+The retained checkpoint tree contains only `progress.txt` and `iter_0000001/common.pt`; it is not restartable.
+The retained `result.json` SHA-256 is `572e2e66f3ace45493234a021e758d1f0960fc09191c3ea9208d1d737568d637` and `common.pt` SHA-256 is `d5855dcbed724b4645c1061c90791101dd32230de6ff1d61544cd11f778e0099`.
+No retry, restore, or deadline extension was performed.
+
+| PP1 node (ranks) | Save-entry `MemAvailable` | State-generation return |
+|---|---:|---:|
+| `nid002928` (16–19) | 6.671 GiB | 6.645 GiB |
+| `nid002930` (20–23) | 0.136 GiB | 0.123 GiB |
+| `nid002934` (24–27) | 1.680 GiB | 1.600 GiB |
+| `nid002956` (28–31) | 2.537 GiB | 2.451 GiB |
+
+The last node-lead sample on `nid002930` reported `MemAvailable=0 kB` at `10:34:12.264 UTC`, with no visible cgroup counters.
+All four supervisors on that node stopped emitting host samples near that time while the other PP1 nodes continued sampling.
+The main loss of headroom preceded the checkpoint: on `nid002930`, adjacent samples during the final backward calls show **20.48 → 10.13 → 0.875 GiB** available at `10:33:46.464`, `10:33:51.557`, and `10:33:56.858 UTC`, before gradient finalization.
+Over the same tail, all four PP1 leads show rising GPU allocator reservations while live allocations fall; rank 20 went from **68.13 → 73.56 GiB** reserved and **60.92 → 29.40 GiB** allocated between calls 252 and 265.
+That timing identifies a region to investigate, but the counters do not attribute the full node availability drop to GPU reservations, host allocations, or reclaim.
+This establishes severe pressure and a telemetry gap, not a kernel OOM kill, transport fault, or a failed node.
+For CSCS triage, request kernel and Slurmd evidence for `nid002930` from `10:33:45 UTC` onward on 2026-11-30, including allocator/reclaim stalls, OOM or hung-task reports, and any relevant process exit records for Slurm job `769488`.
+
+###### Checkpoint-free full-layout timing screen: exact launch review
+
+The user deferred checkpoint work and requested performance measurements with writing disabled.
+The [guarded timing screen](../chonk-native-fnuz-timing-screen-i910bfcf936d3/experiment.toml) changes the accepted `766731` workload from one to four updates and keeps its architecture, batch, optimizer, learning-rate schedule, native FNUZ, replay, native P2P, delayed wgrad, and overlap flags.
+It starts fresh with no `--save`, `--load`, or checkpoint output path, and does not publish a compiler cache.
+Keep the signed source, signed FLA backward, and one verified CK build per node with rank-private copies.
+Remove the compile trace selector and omit the one-update schedule/allocator instrumentation and host-memory telemetry; retain native per-update logging, a host-only check for skipped/rerun updates, and startup/terminal import and CK evidence.
+No memory gate, profiler, additional training collective, or GPU wait is introduced.
+
+No retained generation among the 24 inspected cache manifests matches the signed training archive.
+This is a cold-start screen: update 1 is startup-affected, and updates 2–4 are within-run timings, not an estimate certified by portable warm-cache reuse.
+Retain all four per-update times and tokens/s/GPU, including slow samples, and use the screen to set a future 60-update budget rather than extrapolating from the single 892.9-second cold update alone.
+The steady-state gate remains two unprofiled warm-cache 60-update repeats with windows 11–26 and 45–60.
+
+Reverified both clean signed checkouts, their sole parents, trees and reviewed blobs, and the archive/manifest checksums.
+**289 focused CPU checks passed**; the actual serialized runtime profile, no-save argv, all 64 CK scratch paths, and the native log parser against `766731` were verified.
+
+| Reviewed input | SHA-256 |
+|---|---|
+| Guarded experiment declaration | `e3db77e571c245df29b8371f12b7fc4a5748ab2e51c276aeb4bef71f6993f6e0` |
+| `experiments/validation/chonk_fnuz_oom.py` | `190defb26a724c0c82e2b14bc35a0696b90836645180106aaf7dfbac672a3088` |
+| `config.toml` | `41f3c888536d9c99332087b9d3fb80c5d1cfaa86d299bc0457b1dae998769786` |
+| Megatron archive and manifest | `d6ddcfaa036b6be5d0ca3dd691e20d83cc7061b252f31614f3605ffc86563348` / `6b8165598bf892c22ea847d7e8b08e3ada3cc53b23bfb71b06b4d3e238bb5090` |
+| FLA archive and manifest | `a75422312c4846cf0c43e41c28f9ebf3024b8e2e88de9e67fa27a3efc5efed4a` / `6c383647a70e2c6f0b0fc13f14cd5e0ef6e95ca6d3b34d3e7ecdfdf7e1ba6c1b` |
+
+Request 16 exclusive x86-64 Beverin `csstaff` / `mi300` nodes on `cscs` for 60 minutes, with four MI300A ranks per node, 48 CPUs per rank, all allocatable memory, the four retained exclusions, and the unchanged 2,700-second child and 600-second GPU identity bounds.
+Slurm must execute outside the agent sandbox with normal host filesystem access because the agent does not have 16 nodes; keep `--uenv-passthrough=ignore`, cached image 910, and the explicit launch environment below.
+Keep logs and frozen inputs under `artifacts/experiment-data/runs/chonk-native-fnuz-timing-screen-i910bfcf936d3/<run-id>/`, with private scratch under `/dev/shm/apertus-amd`.
+At review there were 16 eligible idle `cscs` nodes and no active investigation allocation; recheck capacity and the 16-node cap immediately before submission.
+This review is for one submission only, pending exact approval, with no retry, restore, cache publication, or time extension.
+
+```bash
+cd /ritom/scratch/cscs/boeschf/apertus-amd
+uv run --locked /usr/bin/env -i \
+  HOME=/ritom/scratch/cscs/boeschf/apertus-amd/artifacts/experiment-data/pyxis-home-fnuz.Cjg8lEOV \
+  USER=boeschf LOGNAME=boeschf PATH=/usr/bin:/bin SCRATCH=/ritom/scratch/cscs/boeschf \
+  /ritom/scratch/cscs/boeschf/apertus-amd/.venv/bin/apertus run \
+  experiments/chonk-native-fnuz-timing-screen-i910bfcf936d3 \
+  --site /ritom/scratch/cscs/boeschf/apertus-amd/config.toml \
+  --checkout /ritom/scratch/cscs/boeschf/megatron/amd-chonk-post-combine-recompute \
+  --submit --gpus-per-node 4 --cpus-per-task 48 --cpu-bind map_ldom:0,1,2,3 \
+  --time 01:00:00 --cache-mode cold --exclude nid002450,nid002932,nid002966,nid002968 \
+  --cache-image --reservation cscs
+```
+
+The user approved the exact timing-only command above.
+The live recheck found 16 eligible idle `cscs` nodes and no active investigation allocation.
+Job `769742` was submitted once, began running on 16 eligible nodes, and the launch guard was restored.
+The [frozen timing run](../../artifacts/experiment-data/runs/chonk-native-fnuz-timing-screen-i910bfcf936d3/20261130T125129Z-91cff115/) matches the reviewed checkpoint-free profile, validator and FLA backward bytes.
+
+###### `769742` outcome: cold timing sample only
+
+Megatron logged update 1 at **897.3427 s, 292.13 tokens/s/GPU**, with zero skipped or NaN iterations.
+During update 2, ranks 48, 50, 51, 60, 61, and 62 reported HSA queue exceptions on `nid003024` and `nid003034`.
+The supervisor later recorded rank 51 exiting with `SIGKILL`; these observations identify neither the first faulting operation nor the cause of the signal.
+At cancellation, 56 ranks had reported teardown completion; PP1 ranks 20–27 had not.
+The user requested cancellation, and Slurm recorded `CANCELLED` at **35:58** elapsed.
+The raw logs were retained; no checkpoint directory, cache publication, or update 2–4 timing was produced.
+This does not establish steady-state throughput.
+
+###### Checkpoint-free portable cache seed: exact launch review
+
+Keep the `769742` 64-rank training recipe, signed source and FLA, image, transport and instrumentation, but run **one** fresh update so cache capture is not contingent on passing the failed second-update boundary.
+The [guarded cache seed](../chonk-native-fnuz-cache-seed-i910bfcf936d3/experiment.toml) uses the new bounded `cache_probe` procedure, with no `--save`, `--load`, or profiling.
+Retain one verified CK build per node and rank-private copies.
+The validator requires all 64 update, source import, FLA and CK receipts, a finite unskipped native sample, and no checkpoint output.
+
+Only after all training process groups have exited may ranks capture portable artifacts.
+Require all rank contributions and at least one complete Triton object, then publish after validation using the existing locked, whole-object, immutable generation publisher.
+The reviewed GPU identity gives cache namespace `16a219efa81d559519be5b0e1fd51a706195dfe0be7a3d8c09c965a36a87d516` under `artifacts/experiment-data/cache/`, which was absent at review.
+No failed or cancelled run is a source of artifacts.
+The bundle includes supported Triton groups, AITER modules and dataset helpers, not arbitrary Inductor, CK or autotuning state.
+A later four-update run must pin the verified generation explicitly, validate all 64 private restorations, mount the cache read-only and not fall back to cold; it still rebuilds the separately qualified CK object per node and may compile missing specializations.
+A successful warm run tests for recurrence under that start condition; it does not establish a cause for the earlier HSA exceptions or qualify the two 60-update throughput repeats.
+
+Reverified both clean signed checkouts, their sole parents, trees, reviewed blobs and retained archives.
+The frozen workload comparison and all 64 CK paths passed, as did **273 focused CPU checks**.
+The broader suite did not finish within the local test budget and exposed an older launch fixture that does not supply the manifest required by the existing runner.
+
+| Reviewed input | SHA-256 |
+|---|---|
+| Guarded seed declaration | `73f61bf7430cc02326619669d162c143369406e9f21dcc57446fd6f5a161d855` |
+| Timing/seed validator | `c45ec6404fdfc57d20720754e4a3416c71909f4353a901acc0c39f7d11d426d9` |
+| `config.toml` | `41f3c888536d9c99332087b9d3fb80c5d1cfaa86d299bc0457b1dae998769786` |
+| `src/apertus_amd/cache.py` | `3978f55c1bba989de1be37922be6483aac5123de0e8b79cf0ccc116d36216fbe` |
+| `src/apertus_amd/config.py` | `1408ff378d78494f57f2ae8d75b0838c6c6f011748ede6412aa6e55fe2d44395` |
+| `src/apertus_amd/cli.py` | `0d374c0c8b441c7ef30233801c9f9bd16628c94971371c80e953a5ff404530c1` |
+| `src/apertus_amd/runs.py` | `4fda3530187ca75ec6c5c93059b6fc8de5b274a3ea673d7eebadd05ede4f7b18` |
+| `src/apertus_amd/runtime.py` | `fb25e953b6fcfeb005a339cc530bef5fa7a7c167b6875762895166e425b4ec81` |
+
+Request 16 exclusive x86-64 Beverin `csstaff` / `mi300` nodes on `cscs`, all allocatable memory, 4 ranks/node, 48 CPUs/rank and 60 minutes, with the four retained exclusions and the existing 2,700-second training-child and 600-second GPU identity bounds.
+The agent lacks this topology, so Slurm executes outside the agent sandbox with normal host filesystem access, `--uenv-passthrough=ignore`, cached image 910 and the allowlisted environment below.
+Use private scratch `/dev/shm/apertus-amd` and retain inputs, publication evidence and logs under `artifacts/experiment-data/runs/chonk-native-fnuz-cache-seed-i910bfcf936d3/<run-id>/`.
+There were 29 eligible idle nodes after exclusions and no investigation allocation in use at review; recheck before submission.
+The exact approval below is for one cold seed with cache publication only, not a retry, warm run, or checkpoint.
+
+```bash
+cd /ritom/scratch/cscs/boeschf/apertus-amd
+uv run --locked /usr/bin/env -i \
+  HOME=/ritom/scratch/cscs/boeschf/apertus-amd/artifacts/experiment-data/pyxis-home-fnuz.Cjg8lEOV \
+  USER=boeschf LOGNAME=boeschf PATH=/usr/bin:/bin SCRATCH=/ritom/scratch/cscs/boeschf \
+  /ritom/scratch/cscs/boeschf/apertus-amd/.venv/bin/apertus run \
+  experiments/chonk-native-fnuz-cache-seed-i910bfcf936d3 \
+  --site /ritom/scratch/cscs/boeschf/apertus-amd/config.toml \
+  --checkout /ritom/scratch/cscs/boeschf/megatron/amd-chonk-post-combine-recompute \
+  --submit --gpus-per-node 4 --cpus-per-task 48 --cpu-bind map_ldom:0,1,2,3 \
+  --time 01:00:00 --cache-mode cold --exclude nid002450,nid002932,nid002966,nid002968 \
+  --cache-image --reservation cscs
+```
+
+The user approved this exact seed-only command, including portable compiler-cache publication.
+The live recheck found 29 eligible idle nodes and no active investigation allocation.
+Job `769788` was submitted once on 16 eligible nodes, and the one-shot guard was restored.
+The [frozen seed run](../../artifacts/experiment-data/runs/chonk-native-fnuz-cache-seed-i910bfcf936d3/20261130T134656Z-82b00dd8/) matches the reviewed no-checkpoint profile and tooling.
+
+###### `769788` outcome and warm cache screen launch review
+
+Slurm completed `769788` at **18:16**, with all 64 rank receipts and validation passing.
+The cold update took **886.4765 s**, at **295.71 tokens/s/GPU**, with no skips or NaNs and no checkpoint output.
+The publisher merged whole objects and recorded 5,684 differing contributions, which counts collisions across rank contributions, not invalid objects.
+The verified generation contains 420 Triton objects, one AITER module and two dataset helpers in a 99,491,840-byte archive.
+
+| Retained item | Identity |
+|---|---|
+| Namespace | `16a219efa81d559519be5b0e1fd51a706195dfe0be7a3d8c09c965a36a87d516` |
+| Exact immutable generation | `dafb8f2fc57cda767df3109ab230e37b549c09895f7eb78b67d3441a36e27b36` |
+| Payload SHA-256 | `b3844c4ef3445b5ce8393626b684e53ecc7f45eafc2a2ba55c4340e368edf44a` |
+| Manifest SHA-256 | `51103126248f43864f385c112cc2c77584125812d36e92c476370a6a97004cff` |
+| Seed `result.json` SHA-256 | `bcbaab2985002e3d176292f1363d99ac3dc5859084b21d88f64ed7f153b7329e` |
+| Guarded warm declaration SHA-256 | `5bb804cd00de290c18f90d6915242134e964632d3eeb55e660d12827b96fdfc0` |
+
+The [guarded warm recipe](../chonk-native-fnuz-cache-warm-i910bfcf936d3/experiment.toml) matches the seed's signed pins, runtime tooling, environment and geometry, with four updates and the exact verified generation as the only runtime input changes.
+Offline staging and private hydration verified artifact hashes and relocated group paths without changing the published generation.
+The warm run must verify hydration on all 64 ranks and has no cold fallback, new publication, checkpoint I/O or profiling.
+Hydration does not prove that every compiled object is reused, and missing specializations may still compile.
+Compare all four native timing samples with the earlier cold screen and report whether the update-2 failure recurs, without treating one run as a causal test or throughput qualification.
+
+Request the same 16 exclusive `cscs` nodes, 60-minute allocation and 2,700-second training-child bound, with private scratch under `/dev/shm/apertus-amd`.
+The agent lacks this topology, so the launch runs outside the agent sandbox with normal host filesystem access and the explicit environment below.
+The cache mount is read-only and logs and receipts go under `artifacts/experiment-data/runs/chonk-native-fnuz-cache-warm-i910bfcf936d3/<run-id>/`.
+At review there were 29 eligible idle nodes and no active investigation allocation.
+Require exact separate approval and recheck before submitting once.
+
+```bash
+cd /ritom/scratch/cscs/boeschf/apertus-amd
+uv run --locked /usr/bin/env -i \
+  HOME=/ritom/scratch/cscs/boeschf/apertus-amd/artifacts/experiment-data/pyxis-home-fnuz.Cjg8lEOV \
+  USER=boeschf LOGNAME=boeschf PATH=/usr/bin:/bin SCRATCH=/ritom/scratch/cscs/boeschf \
+  /ritom/scratch/cscs/boeschf/apertus-amd/.venv/bin/apertus run \
+  experiments/chonk-native-fnuz-cache-warm-i910bfcf936d3 \
+  --site /ritom/scratch/cscs/boeschf/apertus-amd/config.toml \
+  --checkout /ritom/scratch/cscs/boeschf/megatron/amd-chonk-post-combine-recompute \
+  --submit --gpus-per-node 4 --cpus-per-task 48 --cpu-bind map_ldom:0,1,2,3 \
+  --time 01:00:00 --cache-mode warm \
+  --cache-generation dafb8f2fc57cda767df3109ab230e37b549c09895f7eb78b67d3441a36e27b36 \
+  --exclude nid002450,nid002932,nid002966,nid002968 --cache-image --reservation cscs
+```
+
+The user approved this exact warm-only command, with no checkpoint or cache publication.
+The live recheck found 29 eligible idle reservation nodes and no active investigation allocation.
+Job `769842` was submitted once on the same 16 hosts as the seed, and the one-shot guard was restored.
+The [frozen warm run](../../artifacts/experiment-data/runs/chonk-native-fnuz-cache-warm-i910bfcf936d3/20261130T142301Z-c9f191cb/) matches the reviewed tooling, generation and read-only cache mount.
+
+###### `769842` outcome: hydration passed, no completed warm-start update
+
+All 64 ranks independently verified private hydration of the exact generation (3,363 files, 420 Triton objects and 95,644,433 logical bytes per rank), and all 16 nodes passed CK prewarm.
+No update timing or terminal training validation receipt was recorded.
+Watchdogs on 48 ranks reported a one-element RCCL all-reduce timeout in the optimizer-success agreement (`logical_and_across_model_parallel_group`, `training.py:2182`) at `14:53:15 UTC`, roughly 20 minutes after entering the collective.
+Rank 33 aborted after its watchdog fired; this was the first direct child failure recorded by the runner, not evidence of the first fault.
+Slurm reported `769842.0` as `OUT_OF_MEMORY`, naming `nid002926` (tasks 12–15) at teardown, and the batch job ended `FAILED` at **33:06**.
+The Slurm messages do not establish the exact OOM victim or timestamp, the cause of the earlier stall, or whether warm hydration contributed.
+No HSA queue exception was recorded, and the run never reached the earlier cold run's update-2 boundary.
+No checkpoint or cache publication occurred; the generation manifest, archive, completion marker and `CURRENT` pointer were verified unchanged.
+The retained failed `result.json` SHA-256 is `763d95ff2ee68ee8705afe89c965d07f50228d6a563f8a8afba773c0b5979eae`.
+For CSCS triage, request kernel and Slurmd evidence for `nid002926` from `14:33 UTC` through `14:56 UTC` on 2026-11-30 to locate the OOM incident relative to the optimizer stall.
+
+###### Warm cache repeat excluding `nid002926`: exact launch review
+
+At the user's request, repeat `769842` once with `nid002926` added to the four existing exclusions.
+This is a placement comparison, not a claim that `nid002926` is faulty.
+Keep the same four updates, signed workload, image, tooling, pinned read-only generation, `cscs` placement policy, and deadlines, with no checkpoint I/O, profiling, cold fallback, or publication.
+The validator adds only the exact warm-repeat resource digest; its SHA-256 is `089963bc6f0a958acfce5db6d6d3a905cbc451b3fde5f76759535dda6a357b8a`.
+The recipe, runtime tooling, and generation bytes match `769842`, and **274 focused CPU checks passed**.
+At review there were 28 eligible idle `cscs` nodes after exclusions and no active investigation allocation.
+Recheck capacity and the 16-node cap before submitting once.
+The launch runs outside the agent sandbox with normal host filesystem access, requests 16 exclusive nodes for 60 minutes, and requires separate exact approval.
+Retain outputs in a fresh run directory of the warm experiment and leave the earlier attempts and generation unchanged.
+
+```bash
+cd /ritom/scratch/cscs/boeschf/apertus-amd
+uv run --locked /usr/bin/env -i \
+  HOME=/ritom/scratch/cscs/boeschf/apertus-amd/artifacts/experiment-data/pyxis-home-fnuz.Cjg8lEOV \
+  USER=boeschf LOGNAME=boeschf PATH=/usr/bin:/bin SCRATCH=/ritom/scratch/cscs/boeschf \
+  /ritom/scratch/cscs/boeschf/apertus-amd/.venv/bin/apertus run \
+  experiments/chonk-native-fnuz-cache-warm-i910bfcf936d3 \
+  --site /ritom/scratch/cscs/boeschf/apertus-amd/config.toml \
+  --checkout /ritom/scratch/cscs/boeschf/megatron/amd-chonk-post-combine-recompute \
+  --submit --gpus-per-node 4 --cpus-per-task 48 --cpu-bind map_ldom:0,1,2,3 \
+  --time 01:00:00 --cache-mode warm \
+  --cache-generation dafb8f2fc57cda767df3109ab230e37b549c09895f7eb78b67d3441a36e27b36 \
+  --exclude nid002450,nid002926,nid002932,nid002966,nid002968 --cache-image --reservation cscs
+```
+
+The user approved this exact exclusion-only repeat.
+The live recheck found 28 eligible idle nodes and no active investigation allocation.
+Job `769865` was submitted once on 16 eligible nodes, with none of the five exclusions, and the one-shot guard was restored.
+The [frozen repeat](../../artifacts/experiment-data/runs/chonk-native-fnuz-cache-warm-i910bfcf936d3/20261130T154408Z-2919707a/) matches the reviewed workload, tooling and read-only generation.
+
+###### `769865` outcome: update-2 HSA exceptions recur after warm start
+
+All 64 ranks verified hydration of the exact seed generation, and all 16 nodes passed CK prewarm.
+Update 1 logged **464.4711 s, 564.39 tokens/s/GPU**, with zero skipped or NaN iterations.
+The cold seed logged **886.4765 s, 295.71 tokens/s/GPU**, but the runs used different placements, and the warm repeat still logged Dynamo recompiles.
+No update-2 timing was recorded.
+The first warm-repeat HSA warnings were the last lines in nine PP3 logs on `nid002994` (ranks 52, 53, 55), `nid002996` (56, 57, 58), and `nid003000` (60, 62, 63).
+Those files' modification times fall within **224.16–224.23 s** of the logged update-1 completion.
+In the cold `769742` run, the first six PP3 warning logs on `nid003024` and `nid003034` ended within **222.04–222.10 s** of update-1 completion.
+The early warning hosts are disjoint; `nid003000` also had later PP1 warnings in the cold run, after peer teardown had begun.
+These times locate the host reports, not the first faulting GPU operation or the exact schedule boundary.
+Rank 56 on `nid002996` was the first direct failure recorded by the warm-repeat supervisor (`SIGKILL`, around `15:58:48 UTC`), after the HSA warning wave.
+Slurm accounted `769865` as `CANCELLED` at **25:00** after the user's stop request, with no OOM report in the retained launcher or Slurm logs.
+No checkpoint or cache publication occurred, and the archive, manifest, completion marker and `CURRENT` pointer were unchanged.
+No further job was submitted.
+
+The cold-to-warm recurrence rules out a cold start as a prerequisite for this symptom; it does not isolate a kernel, allocator, or hardware cause.
+Request CSCS kernel/AMDGPU and Slurmd records around **13:12:48–13:13:49 UTC** for the cold PP3 hosts and **15:58:15–15:58:48 UTC** for the warm PP3 hosts on 2026-11-30.
+Ask for the first queue/VM fault, process ID, fault address or reset status where available, and for cgroup OOM and GPU dump activity, so the warning, dump, and kill can be ordered independently.
+Prior job `764998` attributed a late `/dev/shm` surge to GPU dumps after an earlier loss of progress, but neither timing run sampled scratch inventory before its failure.
+Do not use that earlier dump evidence to attribute the current `SIGKILL`.
+
+For a separately reviewed diagnostic, keep the checkpoint-free recipe, pinned warm generation and all lifetime protections, but stop after two updates.
+Record iteration-indexed pipeline fill/drain and gradient-finalization boundaries, plus optimizer entry and return, on every rank.
+On selected PP1 and PP3 ranks, use bounded markers for native reverse dispatch/combine, delayed wgrad, and resident-weight version transitions; correlate them with host/cgroup and scratch telemetry from the existing supervisors.
+Use existing stream ordering, with no added GPU waits, allocator flush, or headroom gate; publish neither cache nor checkpoint and do not count the run as a throughput sample.
+This targets the missing schedule evidence in the `~222–224 s` update-2 window rather than simply excluding more nodes.
+
+###### Two-update warm trace with user-space memory telemetry: exact launch review
+
+The [guarded diagnostic](../chonk-native-fnuz-update2-trace-i910bfcf936d3/experiment.toml) matches `769865` on signed source, image, training geometry, environment, warm cache identity, placement policy and exclusions.
+It stops after two updates and uses host-side tracing and independent supervisor telemetry, without access to `dmesg` or Slurmd.
+All 64 ranks write timestamped entry and return markers for each combined schedule call, gradient finalization, grad-norm preparation, the optimizer and optimizer-success agreement.
+Selected PP1 and PP3 ranks (16, 20, 24, 28, 48, 52, 56, 60, 63) add bounded update-2 host markers for reverse dispatch/combine, expert delayed wgrad and resident forward with cached weight-version state.
+Detailed markers cover calls 1–16, every 32nd call, and calls from 240 onward, with a per-rank record cap; missing return markers are not GPU completion evidence.
+Allocator readings are host-side statistics only; no GPU waits, events, allocator flushes, extra collectives, lifetime edits or memory gates are added.
+The supervisor samples process memory, node `MemAvailable`, visible cgroup OOM counters, PSI and reclaim counters if readable, and the job-owned scratch inventory including dump-file block metadata.
+Do not read core contents or change dump policy, and report missing counters as unavailable.
+Correlate timestamps, ranks, and PIDs before drawing conclusions; this diagnostic is not a throughput measurement.
+
+Use the same verified read-only cache generation, independent private hydration and per-node CK prewarm.
+There is no cold fallback, cache publication, checkpoint I/O, or new source commit.
+Outputs are under `artifacts/experiment-data/runs/chonk-native-fnuz-update2-trace-i910bfcf936d3/<run-id>/`, with private scratch under `/dev/shm/apertus-amd`.
+Both clean signed checkouts, sole parents, reviewed blobs, archives and the pinned cache were verified; **277 focused CPU checks passed**.
+
+| Reviewed input | SHA-256 |
+|---|---|
+| Guarded diagnostic declaration | `5104ade2a817d5fda659cade3dc31af50f4aded44ae47c2b0d47a21b9e54e8b5` |
+| `experiments/validation/chonk_fnuz_oom.py` | `33c6be6e2f5ec6908c00be0773edc1298f64ed1908d37e777ce199d8ff1bfc1b` |
+| `src/apertus_amd/config.py` | `2ee0a6db460f9d1740ad0a7a8265b367f9b4d483ee91814f4ec4b316fcfb72d6` |
+| `src/apertus_amd/memory_telemetry.py` | `ec2fe59a25bf762dfedb23ca9a10949ff7a907734cb58da358dd14bca4a34615` |
+| `config.toml` | `41f3c888536d9c99332087b9d3fb80c5d1cfaa86d299bc0457b1dae998769786` |
+
+Request 16 exclusive x86-64 Beverin `csstaff` / `mi300` nodes on `cscs` for 60 minutes, with four MI300A ranks/node, 48 CPUs/rank and all allocatable memory.
+Keep `block:block`, `pmix`, `disable_rdzv_get`, the 2,700-second child bound and 600-second GPU identity bound.
+The topology is unavailable inside the agent sandbox, so this launch executes outside it with normal host filesystem access, using `--uenv-passthrough=ignore`, cached image 910 and the allowlisted environment below.
+At review there were **zero eligible idle `cscs` nodes**.
+Do not queue or switch placement automatically; recheck that at least 16 eligible nodes are idle and the investigation cap is clear before any separately approved submission.
+
+```bash
+cd /ritom/scratch/cscs/boeschf/apertus-amd
+uv run --locked /usr/bin/env -i \
+  HOME=/ritom/scratch/cscs/boeschf/apertus-amd/artifacts/experiment-data/pyxis-home-fnuz.Cjg8lEOV \
+  USER=boeschf LOGNAME=boeschf PATH=/usr/bin:/bin SCRATCH=/ritom/scratch/cscs/boeschf \
+  /ritom/scratch/cscs/boeschf/apertus-amd/.venv/bin/apertus run \
+  experiments/chonk-native-fnuz-update2-trace-i910bfcf936d3 \
+  --site /ritom/scratch/cscs/boeschf/apertus-amd/config.toml \
+  --checkout /ritom/scratch/cscs/boeschf/megatron/amd-chonk-post-combine-recompute \
+  --submit --gpus-per-node 4 --cpus-per-task 48 --cpu-bind map_ldom:0,1,2,3 \
+  --time 01:00:00 --cache-mode warm \
+  --cache-generation dafb8f2fc57cda767df3109ab230e37b549c09895f7eb78b67d3441a36e27b36 \
+  --exclude nid002450,nid002926,nid002932,nid002966,nid002968 --cache-image --reservation cscs
+```
+
+The user approved one submission of this exact command once at least 16 eligible `cscs` nodes are idle.
+The post-approval capacity check at `16:36 UTC` on 2026-11-30 found zero eligible idle nodes; the two 16-node reservation jobs had scheduled end times around `19:26 UTC`, subject to change.
+No job was submitted or queued, no background watcher was started, and the launch guard remains in place.
+The user subsequently approved queueing the same exact command without waiting for idle capacity.
+The `16:41 UTC` recheck found zero eligible idle nodes and no other active or submitted investigation allocation.
+Job `770021` was submitted once and was `PENDING (Resources)` for 16 exclusive `cscs` nodes, with no estimated start time.
+The [frozen diagnostic](../../artifacts/experiment-data/runs/chonk-native-fnuz-update2-trace-i910bfcf936d3/20261130T164159Z-02177d19/) matches the reviewed telemetry, pinned read-only warm generation, signed sources and tooling; the one-shot guard was restored.
+
+###### `770021` outcome: trace wrapper failed before the first training step
+
+Slurm ran `770021` on 16 eligible hosts on November 30 and accounted it as `FAILED` after **2:40**.
+All 64 ranks verified hydration of the pinned generation, all 16 CK prewarms passed, and all 64 supervisors retained startup memory telemetry.
+All 64 rank logs report `AttributeError: 'OptimizerParamScheduler' object has no attribute 'finalize_model_grads_func'`.
+The Apertus wrapper at frozen `validation.py:4228` passes `args[4]` to the trace, but the signed Megatron signature at `training.py:1977` puts the scheduler at position 4 and the model config at position 5, both zero-based.
+All 64 progress files are empty because hook installation failed before the first update-entry marker.
+This is a trace-wrapper error, not a replay of the update-2 HSA failure or evidence of an OOM.
+The failed `result.json` SHA-256 is `f60e421fa4ff67f8f10c3bbfd7acaf0d31b4ad67e6eabb8c21c73e771e1cec86`.
+The cache generation and `CURRENT` pointer remain unchanged, and no checkpoint or retry was submitted.
+A follow-up should bind the trace to the named `config` parameter and CPU-test the integrated wrapper with the pinned `train_step` call shape before a fresh launch review.
+
+###### Matched update-2 trace: corrected control launch review
+
+The [original-layout control](../chonk-native-fnuz-update2-trace-i910bfcf936d3/experiment.toml) and [rebalanced arm](../chonk-native-fnuz-update2-rebalance-i910bfcf936d3/experiment.toml) share the corrected trace, warm generation, and exact host list from `769865` and `770021`.
+The wrapper binds the signed `train_step` signature by name and passes its `config` to the tracer, not the optimizer scheduler.
+The CPU regression exercises the retained archive's actual signature and call site with a stand-in body, and also exercises keyword arguments.
+Both arms have two updates; the only differing training argument is `--pipeline-model-parallel-layout`.
+The signed Megatron parser validated both PP4/VPP2 layouts and the unchanged VPP-major order of all 42 decoder layers, with embedding on PP0 and head/loss on PP3.
+
+| Physical stage | VPP chunk lengths, original → rebalanced | Transformer / MoE / KDA, original → rebalanced |
+|---|---|---|
+| PP0 | 3+5 → 3+6 | 8/5/7 → 9/6/7 |
+| PP1 | 6+6 → 5+5 | 12/12/9 → 10/10/7 |
+| PP2 | 6+6 → 6+6 | 12/12/9 → 12/12/9 |
+| PP3 | 5+5 → 5+6 | 10/10/6 → 11/11/8 |
+
+Compare the two arms sequentially on the same physical hosts and verify observed rank-to-host/GPU and PP mapping before pairing samples.
+Align by update, physical stage, and forward/backward virtual-microbatch IDs at fill exit and in late backward/drain, not by elapsed time alone.
+For every stage and the worst rank/node overall, report the maximum **sampled** allocated, active, and reserved bytes separately, minimum sampled node `MemAvailable`, and visible reclaim, PSI, cgroup and job-owned scratch growth.
+Treat unmatched or missing boundaries as incomplete coverage, and do not treat current allocator samples as unsampled high-water marks.
+Determine whether PP1 improves without moving the worst observed pressure to another stage, especially PP3 with its retained head/loss and added layers.
+Correlate update-2 host progress and warnings by timestamps, rank, and PID where available; missing host returns do not establish GPU completion or identify the faulting kernel.
+Report finite unskipped updates, failures, and any compiler misses or recompiles separately; identical seed bytes do not imply identical cache hits, and one clean arm does not prove the cause of prior HSA faults.
+
+Reviewed both clean signed checkouts, signer, sole parents, trees, changed blobs, archives, and frozen FLA backward; all 11 runtime tooling files match frozen `770021` byte for byte.
+Verified the cached image's full digest, the pinned warm payload/manifest/completion marker and unchanged `CURRENT`, the read-only EDF inputs, and the expected private CK paths for all 64 ranks in both plans.
+The focused CPU suite with the signed checkout passed **580 checks**, including the signed call-site regression.
+The repository test suite reported **2,460 passed, 12 skipped, 1 failed**; the unrelated historical `test_real_cli_freeze_and_receipt_race_boundary` stub supplies no source `manifest.json`, which the checked-in runner also requires.
+
+| Reviewed input | SHA-256 |
+|---|---|
+| Guarded original declaration | `5104ade2a817d5fda659cade3dc31af50f4aded44ae47c2b0d47a21b9e54e8b5` |
+| Guarded rebalanced declaration | `447a64229a5da0eec70cda016f08c11753b72e42e16816d33d3a4556058f7e74` |
+| Shared `experiments/validation/chonk_fnuz_oom.py` | `8fec34c01b968a008f7fb8078acbc03c79599930633cbc6fca6e83626a4b00be` |
+| `config.toml` | `41f3c888536d9c99332087b9d3fb80c5d1cfaa86d299bc0457b1dae998769786` |
+| Canonical resolved resource object, both arms | `da318622b0bf295f44e42ec5aa585d6d0422a63d62496ab86567cc1966a3ca77` |
+| Cached `image.sqsh` | `910bfcf936d3f7a1dfd17dc560481cfeff6c5d9a7f5619c14f43b17348a28490` |
+| Warm generation payload / manifest | `b3844c4ef3445b5ce8393626b684e53ecc7f45eafc2a2ba55c4340e368edf44a` / `51103126248f43864f385c112cc2c77584125812d36e92c476370a6a97004cff` |
+
+The control asks for 16 exclusive x86-64 Beverin `csstaff` / `mi300` nodes on `cscs` for 60 minutes, with four MI300A ranks per node, 48 CPUs per rank and all allocatable memory.
+It executes outside the agent sandbox with normal host filesystem access because the current agent allocation cannot host the 64-rank topology.
+Keep the site binding, block placement, `pmix`, `disable_rdzv_get`, batch `--uenv-passthrough=ignore`, and existing time bounds.
+The launch environment is allowlisted below; outputs go to `artifacts/experiment-data/runs/chonk-native-fnuz-update2-trace-i910bfcf936d3/<run-id>/` under the shown workspace, with private rank scratch under `/dev/shm/apertus-amd`.
+Keep measurement-only telemetry, one verified CK build per node with private rank copies, and no checkpoint I/O, cache publication, or cold fallback.
+At `10:21 UTC` on 2026-12-01 all 16 pinned hosts were `IDLE+RESERVED` and no investigation allocation was running or queued; the unrelated jobs were left untouched.
+Recheck the same hosts and the 16-node cap after approval; do not queue or substitute hosts if the gate no longer holds.
+
+```bash
+cd /ritom/scratch/cscs/boeschf/apertus-amd
+uv run --locked /usr/bin/env -i \
+  HOME=/ritom/scratch/cscs/boeschf/apertus-amd/artifacts/experiment-data/pyxis-home-fnuz.Cjg8lEOV \
+  USER=boeschf LOGNAME=boeschf PATH=/usr/bin:/bin SCRATCH=/ritom/scratch/cscs/boeschf \
+  /ritom/scratch/cscs/boeschf/apertus-amd/.venv/bin/apertus run \
+  experiments/chonk-native-fnuz-update2-trace-i910bfcf936d3 \
+  --site /ritom/scratch/cscs/boeschf/apertus-amd/config.toml \
+  --checkout /ritom/scratch/cscs/boeschf/megatron/amd-chonk-post-combine-recompute \
+  --submit --gpus-per-node 4 --cpus-per-task 48 --cpu-bind map_ldom:0,1,2,3 \
+  --time 01:00:00 --cache-mode warm \
+  --cache-generation dafb8f2fc57cda767df3109ab230e37b549c09895f7eb78b67d3441a36e27b36 \
+  --nodelist nid002920,nid002922,nid002924,nid002928,nid002930,nid002934,nid002956,nid002960,nid002962,nid002964,nid002984,nid002986,nid002988,nid002994,nid002996,nid003000 \
+  --exclude nid002450,nid002926,nid002932,nid002966,nid002968 --cache-image --reservation cscs
+```
+
+Both recipes were guarded during review.
+The user gave exact one-shot approval for the control command above; the approval used for `770021` was not reused.
+At `10:32 UTC`, all 16 pinned hosts were still `IDLE+RESERVED`, no investigation allocation was running or queued, and the reviewed inputs were reverified.
+The control was submitted once as Slurm job `770899`; the guard was restored and the [frozen run](../../artifacts/experiment-data/runs/chonk-native-fnuz-update2-trace-i910bfcf936d3/20261201T103248Z-31cee77c/) was verified against the reviewed inputs, including the pinned host list and read-only mounts.
+Slurm reported `PENDING (QOSMaxJobsPerUserLimit)` and no estimated start time.
+The `normal` QoS allows one running job per user, and the existing interactive agent allocation `770891` occupies that slot.
+No QoS, allocation, or unrelated job was changed; there is no startup or update evidence yet.
+Review the control evidence before requesting separate exact approval for the rebalanced arm, which remains guarded and unsubmitted.
+
+###### `770899` startup: corrected trace reached update 1
+
+The control started at `10:41:11 UTC` on December 1 on all 16 pinned hosts.
+By the `10:48 UTC` check, all 64 ranks had verified warm hydration and entered the traced update, all 16 node CK prewarms had passed, and startup supervisor streams were retained.
+The `770021` trace-wrapper error did not recur, and no completed update or HSA error had been logged at that check.
+The last forward-only schedule return before the first combined forward/backward call was sampled on all 64 ranks.
+The maximum sampled allocated/active/reserved GiB at that boundary in update 1 were PP0 **48.84/48.95/49.61**, PP1 **60.92/61.12/63.50**, PP2 **53.51/53.66/55.92**, and PP3 **45.41/45.41/47.08**.
+These are per-stage maxima of the sampled statistics, not whole-update peaks or evidence about update 2.
+
+All 64 ranks returned from update 1 at about `10:51:21.81 UTC`, and the training log confirmed a finite, unskipped update in **462.3757 s**, with LM loss **12.70729** and grad norm **2.683** at log precision.
+The logged **566.95 tok/s/GPU** is an instrumented diagnostic sample, not a throughput qualification.
+All 64 ranks entered update 2.
+
+| Stage | Update 1 calls ≥240: max sampled allocated / active / reserved (GiB) | Minimum sampled node `MemAvailable` from call 240 through update return (GiB) |
+|---|---|---|
+| PP0 | 48.96 / 56.94 / 66.42 | 36.69 (`nid002922`) |
+| PP1 | 61.36 / 65.35 / 76.71 | 0.00 (`nid002956`) |
+| PP2 | 53.91 / 59.64 / 68.61 | 19.90 (`nid002984`) |
+| PP3 | 45.83 / 49.38 / 59.01 | 55.39 (`nid002988`) |
+
+The three allocator maxima are taken independently over schedule enter/return samples and need not occur at the same call.
+The `0 kB` sample on `nid002956` was at `10:51:20.305 UTC`; the node still completed the update, and its visible node `oom_kill` counter did not increment in the sampled late window.
+All four PP1 nodes showed increased direct reclaim and `allocstall_normal` in this window, with no visible node `oom_kill` counter increment.
+The last available late-window scratch inventory on each PP1 node showed rank cache and other files, with no observed GPU dump growth in those samples.
+Task cgroup and node PSI counters were unavailable in that window.
+
+###### `770899` outcome: update-2 HSA recurrence; cancelled on request
+
+No rank returned from update 2.
+All PP3 ranks entered combined schedule call 7 (forward virtual microbatch 6, backward 1) without a schedule return.
+All five detailed PP3 ranks recorded a host return from reverse dispatch at about `10:51:30.79 UTC` (about 9 seconds into update 2), with no subsequent detailed marker.
+PP1 continued emitting host markers through `10:53:14.84 UTC`; rank 24 on `nid002956` entered resident forward in call 8 without a matching return, while the three other detailed PP1 ranks returned from a resident forward in that call.
+This orders host observations, not GPU completion, and does not identify the first faulting operation.
+
+Five PP3 ranks logged `HSA_STATUS_ERROR_EXCEPTION`: 48 and 49 on `nid002988`, and 56, 58 and 59 on `nid002996`.
+Their log mtimes were `10:55:45.712` and `10:55:47.090 UTC`, respectively (about 264–265 seconds into update 2), after the loss of traced PP3 progress.
+At `10:55:51 UTC`, the two node-lead supervisors sampled **26.32 GiB** and **35.56 GiB** of job-owned dump-like scratch blocks, respectively.
+On `nid002988`, the node-wide `oom_kill` counter was unchanged at `10:55:56 UTC` and incremented by one by `10:56:18 UTC`, after both the warning log mtime and the first retained dump-growth sample.
+The node-wide counter does not identify the killed process; these samples do not prove what triggered the HSA warning or attribute the earlier loss of progress to an OOM.
+
+The user requested cancellation, and Slurm recorded `CANCELLED` at `10:56:48 UTC` after **15:37**.
+At the first post-cancel check, Slurm was still releasing the allocation; 64 nonempty rank traces remained, with no final `result.json` or checkpoint output.
+Once cleanup finished, the rank results were collected in `result.json` (SHA-256 `bc53060624f990afb357a2cd1e347f4c112c49e7797b25d97080cc352a8e4c78`).
+The result reports a child SIGKILL on rank 51 on `nid002988`, consistent with but not independently attributed to the observed host OOM-counter increment.
+The published cache generation and `CURRENT` were unchanged.
+The rebalanced arm was not submitted.
+
+###### Matched update-2 trace: rebalanced arm exact launch review
+
+The guarded candidate plan was checked against frozen `770899`: only the pipeline-layout training argument differs.
+The matched host list and resource digest, image, signed snapshots, warm generation, corrected validation, and all 11 runtime tooling files match the preceding control review.
+Compare complete update-1 fill and late-backward samples across all four stages, then compare update 2 only through the common traced boundaries.
+If the rebalanced arm reaches later update-2 boundaries, report that as additional coverage rather than pairing those samples with missing control values.
+Keep the same checkpoint-free, read-only warm start, private CK copies, measurement-only observers and deadlines.
+
+At `12:07 UTC` on December 1 all 16 exact hosts were `IDLE+RESERVED` and no investigation job was queued or running.
+The interactive agent allocation `770891` occupied the one running-job slot under `normal` QoS, so the candidate may pend under `QOSMaxJobsPerUserLimit` even with idle hosts.
+Do not change QoS, other jobs, or hosts; seek explicit approval for this command and whether it may pend on QoS.
+The 64-rank topology is unavailable in the agent allocation, so execution is outside the agent sandbox with normal host filesystem access on 16 exclusive Beverin MI300A nodes for at most 60 minutes.
+Output goes under `artifacts/experiment-data/runs/chonk-native-fnuz-update2-rebalance-i910bfcf936d3/<run-id>/`, with private scratch under `/dev/shm/apertus-amd`.
+
+```bash
+cd /ritom/scratch/cscs/boeschf/apertus-amd
+uv run --locked /usr/bin/env -i \
+  HOME=/ritom/scratch/cscs/boeschf/apertus-amd/artifacts/experiment-data/pyxis-home-fnuz.Cjg8lEOV \
+  USER=boeschf LOGNAME=boeschf PATH=/usr/bin:/bin SCRATCH=/ritom/scratch/cscs/boeschf \
+  /ritom/scratch/cscs/boeschf/apertus-amd/.venv/bin/apertus run \
+  experiments/chonk-native-fnuz-update2-rebalance-i910bfcf936d3 \
+  --site /ritom/scratch/cscs/boeschf/apertus-amd/config.toml \
+  --checkout /ritom/scratch/cscs/boeschf/megatron/amd-chonk-post-combine-recompute \
+  --submit --gpus-per-node 4 --cpus-per-task 48 --cpu-bind map_ldom:0,1,2,3 \
+  --time 01:00:00 --cache-mode warm \
+  --cache-generation dafb8f2fc57cda767df3109ab230e37b549c09895f7eb78b67d3441a36e27b36 \
+  --nodelist nid002920,nid002922,nid002924,nid002928,nid002930,nid002934,nid002956,nid002960,nid002962,nid002964,nid002984,nid002986,nid002988,nid002994,nid002996,nid003000 \
+  --exclude nid002450,nid002926,nid002932,nid002966,nid002968 --cache-image --reservation cscs
+```
+
+The user approved this exact one-shot submission, including leaving it pending if the QoS slot blocked startup.
+At `12:11 UTC`, all 16 pinned hosts were still `IDLE+RESERVED`, no investigation allocation was running or queued, and the reviewed inputs were reverified.
+The job was submitted once as `770931` and started at `12:11:28 UTC` on the exact 16 hosts.
+Slurm assigned `cscs_qos` without a QoS override in the submitted command.
+The candidate guard was restored and the [frozen run](../../artifacts/experiment-data/runs/chonk-native-fnuz-update2-rebalance-i910bfcf936d3/20261201T121121Z-c9a62d67/) was verified against `770899`, including the read-only mounts and layout-only training argument change.
+
+By `12:14 UTC`, all 64 ranks had hydrated the warm cache and entered update 1, and all 16 node CK prewarms had passed.
+All 64 recorded rank-to-host and GPU identities matched `770899`.
+No completed update or HSA exception had been logged at this check.
+
+At `12:17 UTC`, both arms had all 64 update-1 fill-exit samples, at the same per-stage virtual microbatch IDs.
+
+| Stage | Original max sampled allocated / active / reserved (GiB) | Rebalanced max sampled allocated / active / reserved (GiB) |
+|---|---|---|
+| PP0 | 48.84 / 48.95 / 49.61 | 53.18 / 53.29 / 53.93 |
+| PP1 | 60.92 / 61.12 / 63.50 | 50.74 / 50.92 / 52.98 |
+| PP2 | 53.51 / 53.66 / 55.92 | 53.43 / 53.65 / 56.22 |
+| PP3 | 45.41 / 45.41 / 47.08 | 47.85 / 47.85 / 49.59 |
+
+PP2 replaced PP1 as the highest sampled stage on all three measures at fill exit, and each overall maximum fell.
+This is a matched fill-exit result, not a conclusion about late backward, whole-update memory, or update-2 completion.
+
+All 64 ranks completed rebalanced update 1 and entered update 2.
+The rebalanced update 1 was finite and unskipped, with **464.2459 s** elapsed, LM loss **12.68881**, and grad norm **2.682** at log precision.
+The diagnostic times (**462.3757 s** original and **464.2459 s** rebalanced) do not establish steady-state throughput or numerical equivalence.
+The signed Megatron initializer offsets its seed by physical pipeline rank, so the same CLI seed does not guarantee identical initial weights after moving layers.
+
+| Stage | Original late max allocated / active / reserved (GiB) | Rebalanced late max allocated / active / reserved (GiB) | Minimum sampled node `MemAvailable`, original → rebalanced (GiB) |
+|---|---|---|---|
+| PP0 | 48.96 / 56.94 / 66.42 | 53.30 / 61.24 / 70.29 | 36.69 → 13.39 |
+| PP1 | 61.36 / 65.35 / 76.71 | 51.32 / 54.55 / 65.52 | 0.00 → 33.98 |
+| PP2 | 53.91 / 59.64 / 68.61 | 53.84 / 56.59 / 67.50 | 19.90 → 24.70 |
+| PP3 | 45.83 / 49.38 / 59.01 | 48.27 / 51.82 / 60.01 | 55.39 → 53.30 |
+
+Device statistics are independent maxima over the sampled schedule enter/return boundaries from call 240 through drain; node minima cover the corresponding window through update return.
+PP0 became the tightest in sampled active and reserved bytes and node headroom, but the worst observed pressure fell on all measures, including allocated bytes (new maximum at PP2).
+These data do not establish whether rebalancing prevents the update-2 HSA recurrence.
+
+At `12:25 UTC`, no rank had returned from rebalanced update 2.
+All stages had advanced beyond their last traced control boundary, but host markers had not advanced since `12:23:06 UTC` at the latest.
+The last candidate schedule entries were calls 28–29 on PP0, 24 on PP1 and PP2, and 23 on PP3, versus 13, 8, 8 and 7 in the control.
+Those additional candidate calls are not matched memory samples.
+Restricted to common update-2 schedule event, call and virtual-microbatch IDs on each rank, the worst sampled reservation fell **76.71 → 73.65 GiB**, but worst sampled allocation rose **61.12 → 62.37 GiB** and active bytes rose **61.36 → 66.24 GiB**.
+All three candidate maxima in that matched prefix were on PP0.
+At this check, `nid002928` on PP0 had sampled **0 kB** `MemAvailable` in the later candidate window, with no logged HSA exception, tracked dump growth, or sampled node OOM-kill increment.
+
+By `12:26:58 UTC`, the candidate had reproduced `HSA_STATUS_ERROR_EXCEPTION` on 13 ranks: ranks 25 and 27 on PP1 (`nid002956`) and 11 PP3 ranks across all four PP3 hosts.
+The associated log mtimes were `12:26:24.456–12:26:30.672 UTC`, about 282–289 seconds into update 2.
+The warning ranks last entered PP1 call 24 or PP3 call 23 without a host return, more than three minutes before their warning log mtimes.
+The PP1 node lead sampled **6.20 GiB** of dump-like scratch at `12:26:24 UTC`, close to the warning log mtimes; the sampling does not establish sub-second causal order.
+No sampled node OOM-kill counter on the warning hosts had incremented at that check.
+The job was still `RUNNING`, with no update-2 return on any rank.
+
+The user requested cancellation, and Slurm recorded `CANCELLED` at `12:29:27 UTC` after **17:59**.
+At the first post-cancel check, Slurm was still releasing the allocation, and all 64 rank traces were retained.
+No retry was submitted.
+
+###### PP0 relief: one-layer follow-up prepared for CPU verification
+
+The [guarded PP0-relief recipe](../chonk-native-fnuz-update2-pp0-relief-i910bfcf936d3/experiment.toml) takes `770931` as its reference and changes only the pipeline-layout training argument.
+It moves layer 25, a MoE/KDA layer, from PP0's second virtual chunk to PP1's second virtual chunk.
+The signed parser confirms all 42 layers retain their order, PP2 and PP3 are unchanged, and the embedding and loss stay on PP0 and PP3 respectively.
+
+| Stage | Rebalanced → PP0 relief: chunk lengths | Rebalanced → PP0 relief: transformer / MoE / KDA |
+|---|---|---|
+| PP0 | 3+6 → 3+5 | 9/6/7 → 8/5/6 |
+| PP1 | 5+5 → 5+6 | 10/10/7 → 11/11/8 |
+| PP2 | 6+6 → 6+6 | 12/12/9 → 12/12/9 |
+| PP3 | 5+6 → 5+6 | 11/11/8 → 11/11/8 |
+
+The validator registers the new exact layout under its own experiment name and shares the existing observers and checks.
+The prior recipes and frozen runs are unchanged.
+Keep the pinned warm read-only generation, host list, signed sources, image, native precision and overlap, checkpoint-free two-update bound, and measurement-only telemetry.
+The focused suite passed **583 CPU checks**, including the signed-parser ownership regression.
+The complete CPU suite reported **2,463 passed, 12 skipped, and 1 failed**, with only the previously observed historical CLI fixture failure due to a missing source `manifest.json`.
+The resolved plan was also checked against frozen `770931`, including read-only cache mounting, all 64 private CK paths, and unchanged runtime tooling.
+Compare the worst sampled memory across all stages at matched fill, late-backward, and common update-2 boundaries, checking whether pressure returns to PP1.
+This is a proposed memory improvement, not evidence of a memory saving or of an HSA fix.
+No GPU run was submitted; an exact launch review and explicit approval are still required.
+
+| Input | SHA-256 |
+|---|---|
+| Guarded PP0-relief declaration | `420b207b7e7ac2a3747a22257ee4c49847bb1767ed3a57ca46d4713863904ddd` |
+| Shared validator with PP0-relief registration | `aa2b678d60a41a0be45f43424a1db4b8cc30feed3c6a205909ae0632b29f151c` |
+
+The exact launch review at `13:04 UTC` on December 1 reverified the clean signed source checkouts, sole parents, trees, reviewed blobs, archives, and pinned cache generation.
+All 16 pinned hosts were `IDLE+RESERVED`, and no investigation job was queued or running.
+The interactive allocation `770891` remains untouched; Slurm may assign a QoS that delays the start.
+Request 16 exclusive x86-64 Beverin `csstaff` / `mi300` nodes on `cscs` for 60 minutes, with four MI300A ranks per node, 48 CPUs per rank and all allocatable memory.
+This topology is not available inside the agent allocation; the job executes outside the agent sandbox with normal host filesystem access.
+The job uses cached image 910, batch `--uenv-passthrough=ignore`, and the allowlisted environment below.
+Outputs go under `artifacts/experiment-data/runs/chonk-native-fnuz-update2-pp0-relief-i910bfcf936d3/<run-id>/` in the shown workspace, with private scratch under `/dev/shm/apertus-amd`.
+Recheck the exact hosts and investigation cap after approval; do not substitute hosts or change QoS.
+
+```bash
+cd /ritom/scratch/cscs/boeschf/apertus-amd
+uv run --locked /usr/bin/env -i \
+  HOME=/ritom/scratch/cscs/boeschf/apertus-amd/artifacts/experiment-data/pyxis-home-fnuz.Cjg8lEOV \
+  USER=boeschf LOGNAME=boeschf PATH=/usr/bin:/bin SCRATCH=/ritom/scratch/cscs/boeschf \
+  /ritom/scratch/cscs/boeschf/apertus-amd/.venv/bin/apertus run \
+  experiments/chonk-native-fnuz-update2-pp0-relief-i910bfcf936d3 \
+  --site /ritom/scratch/cscs/boeschf/apertus-amd/config.toml \
+  --checkout /ritom/scratch/cscs/boeschf/megatron/amd-chonk-post-combine-recompute \
+  --submit --gpus-per-node 4 --cpus-per-task 48 --cpu-bind map_ldom:0,1,2,3 \
+  --time 01:00:00 --cache-mode warm \
+  --cache-generation dafb8f2fc57cda767df3109ab230e37b549c09895f7eb78b67d3441a36e27b36 \
+  --nodelist nid002920,nid002922,nid002924,nid002928,nid002930,nid002934,nid002956,nid002960,nid002962,nid002964,nid002984,nid002986,nid002988,nid002994,nid002996,nid003000 \
+  --exclude nid002450,nid002926,nid002932,nid002966,nid002968 --cache-image --reservation cscs
+```
+
+The user approved the exact command, including pending for a QoS delay.
+The post-approval check at `13:10 UTC` found only four of the 16 exact hosts `IDLE+RESERVED`, with 12 occupied by unrelated job `771028` (scheduled end `16:05:31 UTC`, subject to change).
+No submission was attempted at that point because approval to pend for unavailable hosts was not requested in the prior review.
+The user then explicitly approved queueing the same command for the pinned hosts.
+At `13:11 UTC`, four pinned hosts were still idle, no other investigation job was running or queued, and the reviewed inputs were reverified.
+The job was submitted once as `771029`; at `13:12 UTC` it was `PENDING (Resources)` under Slurm-assigned `cscs_qos`, with an estimated start of `16:05:31 UTC`.
+The guard was restored and the [frozen run](../../artifacts/experiment-data/runs/chonk-native-fnuz-update2-pp0-relief-i910bfcf936d3/20261201T131157Z-331ea659/) was verified, including the layout-only training argument change, reviewed validator and runtime tooling, and read-only mounts.
+No unrelated job was changed.
+
+###### Apertus PR #3 and Megatron `chunk_opt`: offline merge review
+
+[Apertus PR #3](https://github.com/boeschf/apertus-amd/pull/3) was reviewed at head `8efb60d9123130543c32776ebb8e56d4b19f8c39` against `main` `9f47221b5909c4ff9788316a896f15bdeefa4537`.
+The offline merge has conflicts in `src/apertus_amd/config.py`, `src/apertus_amd/runs.py`, and `src/apertus_amd/runtime.py`.
+Six PR files also overlap uncommitted work in the shared checkout: those three files, `README.md`, `src/apertus_amd/cache.py`, and `tests/test_runtime.py`.
+Resolve in a separate worktree and preserve the current work and frozen job `771029`; do not resolve this by replacing either side wholesale.
+
+| Area | Proposed resolution |
+|---|---|
+| Startup `buddyinfo` and sampler resilience | Take best-effort telemetry with explicit coverage gaps and CPU tests for unavailable `/proc/buddyinfo` and transient sampler errors. The PR still fails final validation on any sampler error; define the intended coverage policy explicitly rather than treating error rows as good samples. |
+| Cache root and compatibility | Preserve default `<data-root>/cache`, private rank hydration, the pinned adapter-3 namespace and read-only mounts for warm `cache_probe`, no cold fallback, and publication only after qualified checks and quiescence. If adopting a configurable root and adapter 4, make the new compatibility policy separately selectable and test it with fresh immutable generations. Do not filter out `TORCHDYNAMO_DISABLE` as merely diagnostic. |
+| TE CK cache | Do not seed the matched diagnostics from PR-provided CK artifacts. The current path verifies one node build and installs private copies, and does not permit replacement of a pre-existing private CK object. Portable CK reuse needs separate source/ABI, artifact and lifecycle qualification. |
+| Slurm uenv | Preserve `--uenv-passthrough=ignore` on Beverin; both clients advertise support and the reviewed launches use it. If another scheduler needs omission, make it site-specific and test both policies. |
+| ROCm profiler and image-registration helper | Keep profiling separate from matched diagnostics and throughput measurements, and keep image registration separate from run execution. These utilities do not require changing the active image pin. |
+| PR experiments | Keep separate and launch-blocked; the `OOMdebug` directory also needs a lowercase name under the resolver. The recipes use MBS1/GBS512 and do not enable the native resident FNUZ path; the 60-iteration arm includes a checkpoint. Neither is the matched S4096/MBS2/GBS4096 AMD diagnostic. Do not import the cap, allocator flushing or transport tuning into it. |
+
+[Megatron `chunk_opt`](https://github.com/iomaganaris/Megatron-LM-MoE/tree/chunk_opt) was reviewed at `ee4478557587d58376025435c9dada0fe4ac1f4e`.
+Its four unsigned commits descend from `e242f3c3c1136aeae498529bfde5e06bda9a7cca`, an ancestor of the signed AMD pin, and change only `megatron/training/initialize.py` and `pretrain_gpt.py`.
+The branch merges textually into `2988ed82702cb97eef6e23c1cfa263c69f594d9a`, but the combined change is not an accepted training source.
+The Beverin warmup is already in the base and on the signed pin.
+The worthwhile source candidate is an opt-in, real GPU/NCCL-only `device_id` binding for eager communicator initialization; exclude fake/CPU paths, preserve the existing warmup and startup behavior when off, CPU-test both paths, and require user signing and a separate startup qualification.
+This targets communicator startup and is not evidence of a fix for the post-update-1 HSA failures.
+Do not import the `pretrain_gpt.py` allocator hook: it applies a 96 GiB default to any visible GPU even when the variable is unset, and the PR's 72 GiB override is not a proven memory saving or an allowed diagnostic memory gate.
+No integration merge, signed source change, push, or GPU submission was made for this review.
+
 #### Reduced 24-layer dense-head probe: launch review
 
 The user requested a reduced-depth run before investigating the full-layout stall.

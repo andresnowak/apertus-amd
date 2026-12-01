@@ -1,7 +1,7 @@
 """Stream full-layout schedule and device memory evidence before a possible kill."""
 
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import wraps
 from hashlib import sha256 as sha256_bytes
 from heapq import heappush, heapreplace
@@ -9,7 +9,7 @@ import importlib
 import importlib.abc
 import importlib.metadata
 import importlib.util
-from inspect import unwrap
+from inspect import signature, unwrap
 import json
 import math
 import os
@@ -18,6 +18,7 @@ import re
 import shutil
 import socket
 import stat
+from statistics import mean, median
 import subprocess
 import sys
 from threading import Event as ThreadEvent, Lock, Thread
@@ -25,7 +26,7 @@ from time import monotonic, monotonic_ns, time_ns
 from weakref import ref
 
 from apertus_amd.artifacts import sha256, write_json
-from apertus_amd.config import CACHE_PATHS, option
+from apertus_amd.config import CACHE_PATHS, option, phases
 from apertus_amd.entrypoint import train
 
 
@@ -61,6 +62,32 @@ POST_COMBINE_TREE = "d10bc1e1e764cd5da916011a32bb895071aea5b3"
 POST_COMBINE_ARCHIVE = "d6ddcfaa036b6be5d0ca3dd691e20d83cc7061b252f31614f3605ffc86563348"
 POST_COMBINE_MANIFEST = "6b8165598bf892c22ea847d7e8b08e3ada3cc53b23bfb71b06b4d3e238bb5090"
 POST_COMBINE_ARGS = "2c6914ef575d19938376a5869830b82fa770ab7761c29312b6e00d609a57c267"
+TIMING_SCREEN = "chonk-native-fnuz-timing-screen-i910bfcf936d3"
+TIMING_CACHE_SEED = "chonk-native-fnuz-cache-seed-i910bfcf936d3"
+TIMING_CACHE_WARM = "chonk-native-fnuz-cache-warm-i910bfcf936d3"
+UPDATE2_TRACE = "chonk-native-fnuz-update2-trace-i910bfcf936d3"
+UPDATE2_REBALANCE = "chonk-native-fnuz-update2-rebalance-i910bfcf936d3"
+UPDATE2_PP0_RELIEF = "chonk-native-fnuz-update2-pp0-relief-i910bfcf936d3"
+UPDATE2_REBALANCED_LAYOUT = "Ettt|ttttt|tttttt|ttttt|tttttt|ttttt|tttttt|ttttttL"
+UPDATE2_PP0_RELIEF_LAYOUT = "Ettt|ttttt|tttttt|ttttt|ttttt|tttttt|tttttt|ttttttL"
+UPDATE2_LAYOUT_OVERRIDES = {
+    UPDATE2_REBALANCE: UPDATE2_REBALANCED_LAYOUT,
+    UPDATE2_PP0_RELIEF: UPDATE2_PP0_RELIEF_LAYOUT,
+}
+UPDATE2_DIAGNOSTICS = (UPDATE2_TRACE, *UPDATE2_LAYOUT_OVERRIDES)
+UPDATE2_MATCHED_HOSTS = (
+    "nid002920,nid002922,nid002924,nid002928,nid002930,nid002934,nid002956,nid002960,"
+    "nid002962,nid002964,nid002984,nid002986,nid002988,nid002994,nid002996,nid003000"
+)
+UPDATE2_MATCHED_RESOURCES = "da318622b0bf295f44e42ec5aa585d6d0422a63d62496ab86567cc1966a3ca77"
+UPDATE2_TRACE_GENERATION = "dafb8f2fc57cda767df3109ab230e37b549c09895f7eb78b67d3441a36e27b36"
+UPDATE2_DETAIL_RANKS = (16, 20, 24, 28, 48, 52, 56, 60, 63)
+UPDATE2_DETAIL_LIMIT = 8192
+TIMING_SCREEN_STEPS = 4
+TIMING_SCREEN_ENV = "b1b0c9e311389c74ea10fb962cd4d5d9da4827fe25e15f4ac2b74ad69e3f50fa"
+TIMING_SCREEN_RESOURCES = "0e19c848cdcdc1b646d5b3c5e4998b17a4e0981c6b6c9400797a9ee430987b89"
+# Warm repeat of 769842: add only nid002926 to the existing exclusions.
+TIMING_WARM_REPEAT_RESOURCES = "6e156709b6944e67beb037657fcd526e96249ee814c9c7586245d43c314e9aca"
 SYNC_SAVE_ARGS = ("--save-interval", "1", "--ckpt-staging", "streamed")
 SAVE_GLOO_FLAG = "--ckpt-save-metadata-gloo"
 SAVE_GLOO_SOURCE = "3dc64dcdc88860f3ca6bd160e526dd38abc7a561"
@@ -628,7 +655,7 @@ def verify_ck_prewarm_inputs(settings, rank, env):
         scratch = SAVE_GLOO_SCRATCH
     if (settings["image"]["sha256"] != CK_IMAGE or not settings.get("registry_image_path")
             or settings["scratch_root"] != scratch
-            or settings["cache"]["mode"] != "cold"
+             or (settings["cache"]["mode"] != "cold" and not timing_screen_profile(settings))
             or settings["procedure"]["timeout"] != 2700 or settings["cache"]["timeout"] != 300
             or settings["resources"]["nodes"] != WORLD // 4 or settings["resources"]["gpus_per_node"] != 4
             or rank % 4 != local or rank // 4 != int(env["SLURM_NODEID"])
@@ -4149,6 +4176,355 @@ def wrap_pp1_kda_backward(original, completion, evidence):
     return completion.wrap_consumer(wrap_first_kda_release(original, completion.emit, evidence), "kda")
 
 
+def timing_screen_profile(frozen):
+    """Pin the accepted one-update workload except for timing-only settings and length."""
+    name = frozen.get("experiment")
+    if name not in (TIMING_SCREEN, TIMING_CACHE_SEED, TIMING_CACHE_WARM, *UPDATE2_DIAGNOSTICS):
+        return False
+
+    def digest(value):
+        return sha256_bytes(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    args = frozen["args"].copy()
+    diagnostic = name in UPDATE2_DIAGNOSTICS
+    steps = 2 if diagnostic else 1 if name == TIMING_CACHE_SEED else TIMING_SCREEN_STEPS
+    mode = "warm" if name == TIMING_CACHE_WARM or diagnostic else "cold"
+    kind = "probe" if name == TIMING_SCREEN else "cache_probe"
+    resources = {TIMING_SCREEN_RESOURCES}
+    if name == TIMING_CACHE_WARM:
+        resources.add(TIMING_WARM_REPEAT_RESOURCES)
+    if diagnostic:
+        resources = {UPDATE2_MATCHED_RESOURCES}
+    if args.count("--train-iters") != 1 or option(args, "--train-iters") != str(steps):
+        raise ValueError("unexpected timing screen update count")
+    args[args.index("--train-iters") + 1] = "1"
+    if name in UPDATE2_LAYOUT_OVERRIDES:
+        flag = "--pipeline-model-parallel-layout"
+        if args.count(flag) != 1 or option(args, flag) != UPDATE2_LAYOUT_OVERRIDES[name]:
+            raise ValueError(f"unexpected update-2 pipeline layout for {name}")
+        args[args.index(flag) + 1] = FULL_LAYOUT
+    p = frozen["procedure"]
+    expected = dict(kind=kind, timeout=2700, gpu_identity_timeout=600, startup_trace=True,
+                    validation="../validation/chonk_fnuz_oom.py", auxiliary_source=KDA_RELEASE)
+    if diagnostic:
+        expected.update(memory_telemetry=True, scratch_telemetry=True)
+    if (digest(args) != POST_COMBINE_ARGS or digest(frozen["environment"]) != TIMING_SCREEN_ENV
+            or digest(frozen["resources"]) not in resources
+            or frozen["source"]["commit"] != POST_COMBINE_SOURCE
+            or frozen["entrypoint"] != "pretrain_gpt.py"
+            or frozen["prepare"] != [["make", "-C", "megatron/core/datasets"]]
+            or frozen["image"]["sha256"] != CK_IMAGE
+            or frozen["cache"]["mode"] != mode or frozen["scratch_root"] != "/dev/shm/apertus-amd"
+            or (mode == "warm" and not re.fullmatch(r"[0-9a-f]{64}", frozen["cache"].get("generation", "")))
+            or (diagnostic and frozen["cache"].get("generation") != UPDATE2_TRACE_GENERATION)
+            or {k: v for k, v in p.items() if k != "launch_blocked"} != expected
+            or phases(frozen, Path("/apertus/output")) != [
+                dict(name="probe", output="/apertus/output", extra_args=[])]
+            or tuple(frozen["source_snapshot"][k] for k in ("tree", "sha256", "manifest_sha256"))
+            != (POST_COMBINE_TREE, POST_COMBINE_ARCHIVE, POST_COMBINE_MANIFEST)):
+        raise ValueError("unexpected full-layout timing screen inputs")
+    return True
+
+
+def timing_update_counter(training, get_args, get_rerun, steps=TIMING_SCREEN_STEPS, trace=None):
+    """Check host update state without touching loss tensors or timing GPU work."""
+    original = training.train_step
+    bind = signature(original).bind if trace is not None else None
+    updates = 0
+
+    @wraps(original)
+    def step(*args, **kwargs):
+        nonlocal updates
+        if not updates:
+            live = get_args()
+            if (live.save is not None or live.load is not None or live.train_iters != steps
+                    or live.consumed_train_samples != 0):
+                raise ValueError("timing screen must start fresh without checkpoint I/O")
+        rerun = get_rerun()
+        before = rerun.rerun_count
+        if trace is None:
+            result = original(*args, **kwargs)
+        else:
+            config = bind(*args, **kwargs).arguments["config"]
+            with trace(updates + 1, config):
+                result = original(*args, **kwargs)
+        _, skip, save, early_exit, _, _, _, _ = result
+        if skip or save or early_exit or rerun.rerun_count != before or rerun.discarded_batches:
+            raise ValueError(f"timing screen update {updates + 1} was skipped, rerun, or interrupted")
+        updates += 1
+        return result
+
+    training.train_step = step
+    return lambda: updates
+
+
+class Update2Trace:
+    """Bounded host call-through markers; no tensor retention, events, or GPU waits."""
+
+    def __init__(self, rank, emit, memory):
+        self.rank, self.emit, self.memory = rank, emit, memory
+        self.update = self.call = self.detail_count = 0
+        self.active_call = None
+
+    def write(self, event, *, memory=False, **fields):
+        if memory:
+            try:
+                fields["device_allocator"] = self.memory()
+            except (RuntimeError, OSError) as error:
+                fields["device_allocator_error"] = type(error).__name__
+        self.emit(event, update=self.update, **fields)
+
+    def detailed(self):
+        return (self.rank in UPDATE2_DETAIL_RANKS and self.update == 2
+                and self.active_call is not None
+                and (self.active_call <= 16 or self.active_call >= 240 or self.active_call % 32 == 0))
+
+    def wrap_combined(self, original):
+        @wraps(original)
+        def combined(*args, **kwargs):
+            self.call += 1
+            call = self.call
+            fields = dict(call=call, forward=kwargs.get("f_virtual_microbatch_id"),
+                          backward=kwargs.get("b_virtual_microbatch_id"))
+            sample = call <= 16 or call >= 240 or call % 32 == 0
+            self.write("schedule_enter", memory=sample, **fields)
+            self.active_call = call
+            try:
+                result = original(*args, **kwargs)
+                self.write("schedule_return", memory=sample, **fields)
+                return result
+            finally:
+                self.active_call = None
+
+        return combined
+
+    def wrap_phase(self, original, name, *, detail=False, weight=False):
+        @wraps(original)
+        def phase(*args, **kwargs):
+            # Reserve both records before the call, so a normal return is never
+            # lost to the cap; a missing return otherwise stays meaningful.
+            if detail and (not self.detailed() or self.detail_count + 2 > UPDATE2_DETAIL_LIMIT):
+                return original(*args, **kwargs)
+            fields = dict(call=self.active_call) if detail else {}
+            if detail:
+                self.detail_count += 2
+            if weight:
+                adapter = args[0]
+                cached = adapter._version  # tuple of host integers, no parameter references
+                fields.update(cached_version=cached[0][1] if cached else None,
+                              pending=len(adapter._pending), outstanding=adapter._outstanding)
+            self.write(name + "_enter", memory=not detail, **fields)
+            result = original(*args, **kwargs)
+            if weight:
+                current = adapter._version
+                fields.update(cache_changed=cached != current, cached_version=current[0][1] if current else None,
+                              pending=len(adapter._pending), outstanding=adapter._outstanding)
+            self.write(name + "_return", memory=not detail, **fields)
+            return result
+
+        return phase
+
+    @contextmanager
+    def observe(self, update, config, training, schedules, optimizer, dispatch, combine, resident):
+        self.update = update
+        self.call = self.detail_count = 0
+        patches = []
+
+        def hook(owner, attr, factory):
+            value = getattr(owner, attr)
+            own, raw = attr in vars(owner), vars(owner).get(attr)
+            wrapped = factory(value)
+            setattr(owner, attr, staticmethod(wrapped) if isinstance(raw, staticmethod) else wrapped)
+            patches.append((owner, attr, raw, own))
+
+        try:
+            hook(schedules, "combined_1f1b_schedule_for_interleaved_pipelining", self.wrap_combined)
+            for owner, attr, label in (
+                (config, "finalize_model_grads_func", "grad_finalize"),
+                (optimizer, "prepare_grad_norm", "grad_norm"),
+                (optimizer, "step_after_grad_norm", "optimizer"),
+                (training, "logical_and_across_model_parallel_group", "optimizer_agreement"),
+            ):
+                hook(owner, attr, lambda fn, label=label: self.wrap_phase(fn, label))
+            if update == 2 and self.rank in UPDATE2_DETAIL_RANKS:
+                for owner, attr, label, weight in (
+                    (combine, "backward", "reverse_dispatch", False),
+                    (dispatch, "backward", "reverse_combine", False),
+                    (resident, "drain", "expert_delayed_wgrad", False),
+                    (resident, "_forward", "resident_forward", True),
+                ):
+                    hook(owner, attr, lambda fn, label=label, weight=weight:
+                         self.wrap_phase(fn, label, detail=True, weight=weight))
+            self.write("update_enter", memory=True)
+            yield
+            self.write("update_return", memory=True, schedule_calls=self.call, detail_records=self.detail_count)
+        finally:
+            for owner, attr, raw, own in reversed(patches):
+                if own:
+                    setattr(owner, attr, raw)
+                else:
+                    delattr(owner, attr)
+            self.active_call = None
+
+
+def run_timing_screen(output, source, entrypoint, argv, frozen):
+    """Keep only startup identity and a host-only update counter in the timing child."""
+    if (argv != frozen["args"] or entrypoint != frozen["entrypoint"]
+            or any(os.environ.get(k) != v for k, v in frozen["environment"].items())
+            or int(os.environ["WORLD_SIZE"]) != WORLD
+            or sha256(Path("/apertus/source/manifest.json")) != POST_COMBINE_MANIFEST):
+        raise ValueError("live and frozen timing screen inputs disagree")
+    rank = int(os.environ["RANK"])
+    steps = int(option(argv, "--train-iters"))
+    ck = []
+    diagnostic = frozen["experiment"] in UPDATE2_DIAGNOSTICS
+
+    def emit(event, **fields):
+        ck.append(dict(event=event, rank=rank, **fields))
+
+    seed = prewarm_ck(output, rank, emit)
+    finder = install_kda_release()
+    observer = {}
+    trace_file = (output / f"update2-progress-rank-{rank}.jsonl").open("x") if diagnostic else nullcontext()
+    with trace_file as stream:
+        def before_run():
+            from megatron.core.rerun_state_machine import get_rerun_state_machine
+            from megatron.training import get_args, training
+
+            importlib.import_module("fla.ops.kda.chunk")
+            verify_kda_release_imports()
+            trace = None
+            if stream is not None:
+                import torch
+                from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
+                from megatron.core.pipeline_parallel import schedules
+                from megatron.core.transformer.moe.fused_a2a import FusedCombine, FusedDispatch
+                from megatron.core.transformer.moe.resident_fp8 import ResidentFP8Experts
+
+                lock = Lock()
+
+                def write(event, **fields):
+                    with lock:
+                        print(json.dumps(dict(event=event, rank=rank, pid=os.getpid(), unix_ns=time_ns(),
+                                              monotonic_ns=monotonic_ns(), **fields),
+                                         separators=(",", ":")), file=stream, flush=True)
+
+                def memory():
+                    stats = torch.cuda.memory_stats()
+                    return {k: stats[k] for k in ("allocated_bytes.all.current", "active_bytes.all.current",
+                                                  "reserved_bytes.all.current", "inactive_split_bytes.all.current",
+                                                  "num_alloc_retries", "num_ooms") if k in stats}
+
+                tracer = Update2Trace(rank, write, memory)
+                def trace(update, config):
+                    return tracer.observe(update, config, training, schedules, LayerWiseDistributedOptimizer,
+                                          FusedDispatch, FusedCombine, ResidentFP8Experts)
+            observer["updates"] = timing_update_counter(training, get_args, get_rerun_state_machine, steps, trace)
+
+        try:
+            train(output, source, entrypoint, argv, before_run=before_run)
+            if observer["updates"]() != steps:
+                raise ValueError("incomplete timing screen updates")
+            verify_ck_training(seed, emit)
+            evidence = verify_kda_release_imports()
+            import torch
+
+            torch.distributed.destroy_process_group()
+            write_json(output / f"timing-screen-rank-{rank}.json",
+                       dict(rank=rank, ck=ck, kda=evidence, updates=observer["updates"]()))
+        finally:
+            sys.meta_path.remove(finder)
+
+
+def timing_screen_samples(text, steps=TIMING_SCREEN_STEPS):
+    """Validate and retain every native iteration line in order."""
+    rows = []
+    fields = ("consumed samples", "elapsed time per iteration (ms)", "tokens per sec per GPU",
+              "global batch size", "lm loss", "grad norm", "number of skipped iterations",
+              "number of nan iterations")
+    for line in text.splitlines():
+        m = re.search(r"\biteration\s+(\d+)\s*/\s*(\d+)\s*\|", line)
+        if not m:
+            continue
+        i, target = map(int, m.groups())
+        if i != len(rows) + 1 or target != steps:
+            raise ValueError("missing, duplicate, or out-of-order timing sample")
+        try:
+            values = [re.search(r"\|\s*" + re.escape(k) + r":\s*([^|]+)", line).group(1)
+                      for k in fields]
+            samples, millis, rate, batch, loss, norm, skip, nan = map(float, values)
+        except (AttributeError, ValueError) as error:
+            raise ValueError("incomplete timing sample") from error
+        tokens_per_gpu = BATCH * SEQ // WORLD
+        if (not all(map(math.isfinite, (samples, millis, rate, batch, loss, norm, skip, nan)))
+                or samples != i * BATCH or batch != BATCH or min(millis, rate, loss, norm) <= 0
+                or skip or nan or not math.isclose(rate, tokens_per_gpu * 1000 / millis,
+                                                   rel_tol=0.0001, abs_tol=0.01)):
+            raise ValueError(f"invalid timing sample for update {i}")
+        rows.append(dict(update=i, consumed_samples=int(samples), seconds=millis / 1000,
+                         tokens_per_second_per_gpu=rate, lm_loss=loss, grad_norm=norm))
+    if len(rows) != steps:
+        raise ValueError(f"timing screen lacks all {steps} samples")
+    return rows
+
+
+def check_timing_screen(run):
+    """Report cold startup and within-run timing without claiming portable cache reuse."""
+    output = run / "output"
+    frozen = json.loads((run / "resolved.json").read_text())
+    steps = int(option(frozen["args"], "--train-iters"))
+    generation = frozen["cache"].get("generation")
+    diagnostic = frozen["experiment"] in UPDATE2_DIAGNOSTICS
+    scope = "two-update fault trace; not throughput" if diagnostic else "checkpoint-free timing screen"
+    result = dict(status="failed", scope=scope, cache_mode=frozen["cache"]["mode"])
+    try:
+        handoffs = [ck_handoff(json.loads((output / f"ck-prewarm-node-{node}.json").read_text()), node)
+                    for node in range(WORLD // 4)]
+        verify_ck_handoffs(handoffs)
+        if (output / "checkpoints").exists() or (output / "checkpoints").is_symlink():
+            raise ValueError("unexpected checkpoint output")
+        if sha256(run / "auxiliary.py") != KDA_RELEASE["sha256"]:
+            raise ValueError("retained KDA module bytes changed")
+        hydrated = []
+        for rank in range(WORLD):
+            receipt = json.loads((output / f"timing-screen-rank-{rank}.json").read_text())
+            imports = json.loads((output / f"imports-{rank}.json").read_text())
+            if (receipt["rank"] != rank or receipt["updates"] != steps
+                    or receipt["kda"] != {k: KDA_RELEASE[k] for k in ("commit", "sha256")}
+                    or imports["verified_modules"] <= 0):
+                raise ValueError(f"incomplete timing screen receipt for rank {rank}")
+            text = (output / f"rank-{rank}.log").read_text(errors="replace")
+            verify_ck_rank(receipt["ck"], text, rank, handoffs[rank // 4])
+            if diagnostic:
+                trace = [json.loads(line) for line in
+                         (output / f"update2-progress-rank-{rank}.jsonl").read_text().splitlines()]
+                if ([(row["event"], row["update"]) for row in trace
+                     if row["event"] in {"update_enter", "update_return"}]
+                        != [("update_enter", 1), ("update_return", 1), ("update_enter", 2), ("update_return", 2)]
+                        or not (output / f"host-memory-rank-{rank}.jsonl").stat().st_size):
+                    raise ValueError(f"missing two-update boundary or host telemetry evidence on rank {rank}")
+            if generation:
+                row = json.loads((output / f"cache-hydration-rank-{rank}.json").read_text())
+                if (row.pop("rank") != rank or row["generation"] != generation
+                        or min(row["payload_bytes"], row["files"], row["triton_objects"]) <= 0):
+                    raise ValueError(f"rank {rank} lacks verified warm cache hydration")
+                hydrated.append(row)
+        if hydrated:
+            if any(row != hydrated[0] for row in hydrated):
+                raise ValueError("ranks hydrated different cache payloads")
+            result["cache_hydration"] = dict(hydrated[0], ranks=len(hydrated))
+        rows = timing_screen_samples(text, steps)  # Megatron logs iterations on the last rank.
+        later = [row["seconds"] for row in rows[1:]]
+        if later:
+            result["later_seconds"] = dict(min=min(later), max=max(later), median=median(later), mean=mean(later))
+        result.update(status="passed", ranks=WORLD, updates=rows)
+    except Exception as exc:
+        result["error"] = str(exc)
+        raise
+    finally:
+        write_json(output / "checks.json", result)
+
+
 def run_training(output, source, entrypoint, argv):
     """Persist progress incrementally, including the last entered schedule call."""
     rejected = {"--load", "--pretrained-checkpoint", "--finetune", "--async-save", "--profile",
@@ -4519,9 +4895,18 @@ def check(run):
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["train"] and len(sys.argv) >= 6:
-        run_training(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], sys.argv[5:])
+        output, source = Path(sys.argv[2]), Path(sys.argv[3])
+        frozen = json.loads((output.parent / "resolved.json").read_text())
+        if timing_screen_profile(frozen):
+            run_timing_screen(output, source, sys.argv[4], sys.argv[5:], frozen)
+        else:
+            run_training(output, source, sys.argv[4], sys.argv[5:])
     elif sys.argv[1:2] == ["check"] and len(sys.argv) == 3:
-        check(Path(sys.argv[2]))
+        run = Path(sys.argv[2])
+        if timing_screen_profile(json.loads((run / "resolved.json").read_text())):
+            check_timing_screen(run)
+        else:
+            check(run)
     elif sys.argv[1:2] == ["compare-post-combine"] and len(sys.argv) == 5:
         report = compare_post_combine_memory(Path(sys.argv[2]), Path(sys.argv[3]))
         with Path(sys.argv[4]).open("x") as stream:

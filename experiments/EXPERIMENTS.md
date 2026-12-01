@@ -480,8 +480,18 @@ The one-writer arm reduced incremental memory pressure in this fixture, but full
 Job [`769454`](chonk-swissai-resident-fnuz-i910bfcf936d3/EXECUTION.md#769454-outcome-local-queue-passed-and-removed-manager-setup-overhead) verified exact reload and all-rank failure propagation with in-process writer results.
 The local queue removed the helper processes and reduced observed setup-window pressure by about 2.7 GiB per node in the fixture.
 The full-layout validator adds save-boundary measurements without introducing memory gates.
-The [guarded 64-rank serialized save](chonk-swissai-resident-fnuz-i910bfcf936d3/EXECUTION.md#full-layout-serialized-local-results-save-exact-launch-review) combines the qualified writer cap and in-process queue without changing the training workload and awaits exact launch approval.
+The [approved 64-rank serialized save](chonk-swissai-resident-fnuz-i910bfcf936d3/EXECUTION.md#769488-observations-finite-update-pre-plan-save-failure), job `769488`, reproduced a finite, unskipped full-layout update but hit pre-Gloo RCCL metadata timeouts and wrote no shards.
+It did not exercise the writer cap or in-process queue at full layout.
 Distributed checkpoint/restart, portable cache reuse, and steady-state throughput remain unqualified.
+Checkpoint work is deferred while the [guarded checkpoint-free timing screen](chonk-swissai-resident-fnuz-i910bfcf936d3/EXECUTION.md#checkpoint-free-full-layout-timing-screen-exact-launch-review) is prepared for four full-layout updates without profiling or a portable cache.
+The checkpoint-free cache seed `769788` passed one cold full-layout update and published a verified portable generation.
+The [warm-start screen `769842`](chonk-swissai-resident-fnuz-i910bfcf936d3/EXECUTION.md#769842-outcome-hydration-passed-no-completed-warm-start-update) verified all-rank hydration but failed before logging update 1, with optimizer-agreement timeouts and a Slurm OOM report.
+The [warm repeat `769865`](chonk-swissai-resident-fnuz-i910bfcf936d3/EXECUTION.md#769865-outcome-update-2-hsa-exceptions-recur-after-warm-start) excluded that node and passed update 1, but update-2 HSA exceptions recurred and the job was cancelled.
+The [two-update trace `770021`](chonk-swissai-resident-fnuz-i910bfcf936d3/EXECUTION.md#770021-outcome-trace-wrapper-failed-before-the-first-training-step) passed warm hydration and CK prewarm but hit a wrapper error before update 1.
+The [guarded matched trace pair](chonk-swissai-resident-fnuz-i910bfcf936d3/EXECUTION.md#matched-update-2-trace-corrected-control-launch-review) fixes argument binding and compares original and rebalanced pipeline placement on the same 16 hosts without checkpoint I/O or cache publication.
+The rebalanced layout shrinks both PP1 chunks but adds work to PP0 and PP3, so the comparison measures the worst observed pressure across all four stages.
+Rebalanced job `770931` reduced the worst observed update-1 memory pressure but still stalled and produced HSA warnings in update 2.
+The [guarded PP0-relief follow-up](chonk-swissai-resident-fnuz-i910bfcf936d3/EXECUTION.md#pp0-relief-one-layer-follow-up-prepared-for-cpu-verification) moves just layer 25 from PP0 to PP1 to test whether it improves the new PP0 bottleneck without moving the worst pressure back to PP1.
 The [reduced 24-layer dense-head fit probe](chonk-reduced24-native-fnuz-dense-fit-i910bfcf936d3/experiment.toml) keeps the original full batch and parallel degrees but uses the signed source before output chunking and FC1 replay.
 Job `760023` failed the startup GPU identity rendezvous before training; reduced-model fit was not tested.
 It is guarded against relaunch and cannot establish full Chonk fit.

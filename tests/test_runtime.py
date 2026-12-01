@@ -48,6 +48,49 @@ def test_auto_cold_warm_selection(tmp_path):
     assert runtime.choose_generation(tmp_path, {}, "auto")["generation"] is None
     with pytest.raises(ValueError):
         runtime.choose_generation(tmp_path, {}, "warm")
+    assert runtime.choose_generation(tmp_path, {}, "warm", generation="b" * 64)["generation"] == "b" * 64
+    with pytest.raises(ValueError):
+        runtime.choose_generation(tmp_path, {}, "cold", generation="b" * 64)
+
+
+@pytest.mark.parametrize(("mode", "contributions", "expected"), [
+    ("cold", ("triton", "helpers"), "published"),
+    ("cold", ("helpers", "helpers"), "failed"),
+    ("cold", ("triton", None), "failed"),
+    ("warm", (None, None), "disabled (read-only warm probe)"),
+    ("warm", ("triton", "helpers"), "failed"),
+])
+def test_cache_probe_requires_validation_and_only_seed_publishes(
+    tmp_path, monkeypatch, mode, contributions, expected,
+):
+    session = tmp_path / "session"
+    session.mkdir()
+    gathered = []
+    for i, artifact in enumerate(contributions):
+        bundle = tmp_path / f"rank-{i}"
+        if artifact:
+            bundle.mkdir()
+            write_json(bundle / "manifest.json", {"files": {f"{artifact}/object": {}}})
+        gathered.append({"bundles": [str(bundle)] if artifact else [], "errors": []})
+    calls = []
+
+    def child(command, *args, **kwargs):
+        if "check" in command:
+            calls.append("check")
+        else:
+            assert calls == ["check"]
+            calls.append("publish")
+            write_json(session / "publication.json", {"publication": "published", "published_generation": "a" * 64})
+
+    monkeypatch.setattr(runtime, "child", child)
+    settings = {"cache": {"timeout": 1, "max_gb": 1, "mode": mode},
+                "procedure": {"kind": "cache_probe"}, "validation": True, "resources": {"time": "01:00:00"}}
+    result = {"status": "passed", "cache": {"descriptor": {}, "generation": "a" * 64 if mode == "warm" else None}}
+    got = runtime.complete(settings, tmp_path, tmp_path, session, rank=0, source=tmp_path, env={},
+                           gathered=gathered, result=result)
+    assert got["status"] == ("failed" if expected == "failed" else "passed")
+    assert got["cache"]["publication"] == expected
+    assert calls == (["check", "publish"] if expected == "published" else ["check"])
 
 
 def test_interruption_waits_for_child_before_returning(tmp_path, monkeypatch):

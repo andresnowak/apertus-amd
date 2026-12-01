@@ -57,7 +57,8 @@ def edf(value: dict, directory: Path) -> str:
     if "source_snapshot" in value:
         values["mounts"].append(f"{value['source_snapshot']['directory']}:/apertus/source:ro")
         if value["procedure"]["kind"] != "probe":
-            values["mounts"].append(f"{value['data_root']}/cache:/apertus/cache")
+            readonly = value["procedure"]["kind"] == "cache_probe" and value["cache"]["mode"] == "warm"
+            values["mounts"].append(f"{value['data_root']}/cache:/apertus/cache" + (":ro" if readonly else ""))
     if value["validation"]:
         values["mounts"].append(f"{directory}/validation.py:/apertus/validation.py:ro")
     if "auxiliary_source" in value["procedure"]:

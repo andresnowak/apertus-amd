@@ -194,8 +194,14 @@ def sample(stream, pid, *, node_lead, event, mappings=False, scratch=None):
                                       }, sep=" ")}
                           for group in cgroup_paths()}
         row["node_memory"] = fields(Path("/proc/meminfo"), {
-            "MemTotal", "MemAvailable", "MemFree", "AnonPages", "Shmem", "Unevictable", "Slab"
+            "MemTotal", "MemAvailable", "MemFree", "AnonPages", "Shmem", "Unevictable", "Slab",
+            "Dirty", "Writeback",
         })
+        row["node_memory_pressure"] = text(Path("/proc/pressure/memory"))
+        row["node_reclaim"] = fields(Path("/proc/vmstat"), {
+            "pgscan_direct", "pgsteal_direct", "pgscan_kswapd", "pgsteal_kswapd",
+            "allocstall_dma", "allocstall_dma32", "allocstall_normal", "allocstall_movable", "oom_kill",
+        }, sep=" ")
         stat = os.statvfs("/dev/shm")
         row["shm_used_bytes"] = (stat.f_blocks - stat.f_bfree) * stat.f_frsize
     if mappings:

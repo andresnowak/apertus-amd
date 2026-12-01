@@ -76,13 +76,17 @@ def group_bytes(data: bytes, names: set[str], *, source: Path | None = None,
     return canonical({"child_paths": children})
 
 
-def capture(payload: Path, destination: Path, *, max_bytes: int) -> dict:
+def capture(payload: Path, destination: Path, *, max_bytes: int, preserve_failed: bool = False) -> dict:
     """Capture quiescent portable objects in a new bundle; omit mutable cache state."""
     destination.mkdir()
     files, skipped, total = {}, [], 0
     try:
         candidates = {}
-        for path in sorted(payload.rglob("*")):
+        # TMPDIR may contain transient sockets or compiler process state, not
+        # portable objects. Leave it in job-owned scratch for normal teardown.
+        paths = (p for top in payload.iterdir() if top.name != "tmp"
+                 for p in (top, *top.rglob("*")))
+        for path in sorted(paths):
             name = str(path.relative_to(payload))
             if path.is_symlink():
                 raise ValueError(f"nonportable cache link: {name}")
@@ -131,7 +135,8 @@ def capture(payload: Path, destination: Path, *, max_bytes: int) -> dict:
         write_json(destination / "manifest.json", record)
         return record
     except BaseException:
-        shutil.rmtree(destination)
+        if not preserve_failed:
+            shutil.rmtree(destination)
         raise
 
 
@@ -224,7 +229,7 @@ def stage(root: Path, descriptor: dict, destination: Path, *, max_bytes: int,
     return record
 
 
-def restore(staged: Path, destination: Path, *, max_bytes: int) -> dict:
+def restore(staged: Path, destination: Path, *, max_bytes: int, verify_private: bool = False) -> dict:
     """Hydrate a fresh private cache from a node snapshot, relocating final paths."""
     record = json.loads((staged / "manifest.json").read_text())
     verify(staged, record, max_bytes=max_bytes)
@@ -241,6 +246,17 @@ def restore(staged: Path, destination: Path, *, max_bytes: int) -> dict:
         for group in (destination / "triton").glob("*/__grp__*.json"):
             group.write_bytes(group_bytes(group.read_bytes(), {p.name for p in group.parent.iterdir()},
                                           destination=group.parent.resolve()))
+        if verify_private:
+            for name, metadata in record["files"].items():
+                target = destination / name
+                if name.startswith("triton/") and target.name.startswith("__grp__"):
+                    normalized = group_bytes(target.read_bytes(), {p.name for p in target.parent.iterdir()},
+                                             source=target.parent.resolve())
+                    digest = hashlib.sha256(normalized).hexdigest()
+                else:
+                    digest = sha256(target)
+                if digest != metadata["sha256"]:
+                    raise ValueError(f"private cache hydration mismatch: {name}")
     except BaseException:
         shutil.rmtree(destination)
         raise

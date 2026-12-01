@@ -39,6 +39,8 @@ def phases(experiment: dict, output: Path) -> list[dict]:
         return [{"name": str(index), "output": str(output / str(index)), "argv": command}
                 for index, command in enumerate(experiment["procedure"]["commands"])]
     kind = experiment["procedure"]["kind"]
+    if kind == "cache_probe":
+        return [{"name": "probe", "output": str(output), "extra_args": []}]
     if kind == "probe":
         if experiment["procedure"].get("startup_only"):
             return []
@@ -71,8 +73,9 @@ def resolve(experiment: Path, *, site: Path = Path("config.toml"), **overrides) 
         raise ValueError("experiment directory must have a simple experiment ID")
     value.setdefault("procedure", {"kind": "train"})
     procedure = value["procedure"]
-    if procedure["kind"] not in {"train", "restart", "commands", "probe"}:
-        raise ValueError("procedure must be train, restart, commands, or probe")
+    if procedure["kind"] not in {"train", "restart", "commands", "probe", "cache_probe"}:
+        raise ValueError("procedure must be train, restart, commands, probe, or cache_probe")
+    bounded_probe = procedure["kind"] in {"probe", "cache_probe"}
     if "launch_blocked" in procedure and (not isinstance(procedure["launch_blocked"], str)
                                           or not procedure["launch_blocked"].strip()):
         raise ValueError("launch_blocked requires a nonempty review reason")
@@ -85,7 +88,7 @@ def resolve(experiment: Path, *, site: Path = Path("config.toml"), **overrides) 
     if procedure["kind"] == "restart" and validation is None:
         raise ValueError("restart procedure requires an explicit validation script")
     if "memory_telemetry" in procedure and (
-        procedure["kind"] != "probe" or procedure["memory_telemetry"] is not True
+        not bounded_probe or procedure["memory_telemetry"] is not True
     ):
         raise ValueError("memory_telemetry=true is supported only for bounded probes")
     if "scratch_telemetry" in procedure and (
@@ -94,7 +97,7 @@ def resolve(experiment: Path, *, site: Path = Path("config.toml"), **overrides) 
         raise ValueError("scratch_telemetry=true requires probe memory telemetry")
     if "auxiliary_source" in procedure:
         aux = procedure["auxiliary_source"]
-        if (procedure["kind"] != "probe" or validation is None or not isinstance(aux, dict)
+        if (not bounded_probe or validation is None or not isinstance(aux, dict)
                 or set(aux) != {"commit", "manifest_sha256", "path", "sha256"}
                 or any(not isinstance(v, str) for v in aux.values())
                 or not re.fullmatch(r"[0-9a-f]{40}", aux["commit"])
@@ -106,10 +109,10 @@ def resolve(experiment: Path, *, site: Path = Path("config.toml"), **overrides) 
         or "checkpoint" in procedure or "memory_telemetry" in procedure
     ):
         raise ValueError("startup_only=true requires a probe without checkpoint or child memory telemetry")
-    if "startup_trace" in procedure and (procedure["kind"] != "probe" or procedure["startup_trace"] is not True):
+    if "startup_trace" in procedure and (not bounded_probe or procedure["startup_trace"] is not True):
         raise ValueError("startup_trace=true is supported only for probes")
     if "gpu_identity_timeout" in procedure and (
-        procedure["kind"] != "probe" or type(procedure["gpu_identity_timeout"]) is not int
+        not bounded_probe or type(procedure["gpu_identity_timeout"]) is not int
         or procedure["gpu_identity_timeout"] <= 0
     ):
         raise ValueError("gpu_identity_timeout requires a probe and positive integer seconds")
@@ -119,9 +122,21 @@ def resolve(experiment: Path, *, site: Path = Path("config.toml"), **overrides) 
                 or any(type(rank) is not int or rank < 0 for rank in ranks)
                 or len(set(ranks)) != len(ranks)):
             raise ValueError("memory_mapping_ranks requires telemetry and unique nonnegative rank IDs")
-    if procedure["kind"] == "probe":
+    if bounded_probe:
         if type(procedure.get("timeout")) is not int or procedure["timeout"] <= 0:
             raise ValueError("probe requires a positive timeout in seconds")
+    generation = overrides.get("cache_generation")
+    if procedure["kind"] == "cache_probe":
+        mode = overrides.get("cache_mode")
+        if (validation is None or mode not in {"cold", "warm"} or overrides.get("compare_run")
+                or set(procedure) & {"checkpoint", "split", "commands"}):
+            raise ValueError("cache_probe requires validation, no checkpoint, and explicit cold or warm mode")
+        if (mode == "cold" and generation is not None
+                or mode == "warm" and (not isinstance(generation, str) or not re.fullmatch(r"[0-9a-f]{64}", generation))):
+            raise ValueError("warm cache_probe requires an exact cache generation; cold cannot select one")
+    elif generation is not None:
+        raise ValueError("exact cache generation is supported only by cache_probe")
+    if procedure["kind"] == "probe":
         if overrides.get("compare_run") or overrides.get("cache_mode") not in (None, "auto", "cold"):
             raise ValueError("probe uses no comparison or shared cache hydration/publication")
         if "checkpoint" in procedure:
@@ -166,6 +181,9 @@ def resolve(experiment: Path, *, site: Path = Path("config.toml"), **overrides) 
            for command in value["prepare"]):
         raise ValueError("prepare must contain command argument arrays")
     reserved = {"--save"}
+    if procedure["kind"] == "cache_probe":
+        reserved |= {"--load", "--pretrained-checkpoint", "--finetune", "--async-save", "--save-interval",
+                     "--save-iters", "--non-persistent-save-interval", "--exit-interval", "--profile"}
     if procedure["kind"] == "restart":
         reserved |= {"--load", "--exit-interval"}
         steps = int(option(args, "--train-iters", 0))
@@ -234,6 +252,7 @@ def resolve(experiment: Path, *, site: Path = Path("config.toml"), **overrides) 
         image_path = image_path.resolve()
     return {"experiment": name, **value, "validation": validation, "environment": env, "resources": resources,
              "image_path": str(image_path), "data_root": str(root.resolve()),
-            "scratch_root": str(scratch), "cache": {**settings["cache"], "mode": mode},
+             "scratch_root": str(scratch), "cache": {**settings["cache"], "mode": mode,
+                                                     **({"generation": generation} if generation else {})},
             "launch": {"job_id": job_id, "submit": bool(overrides.get("submit"))},
             "compare_run": str(Path(overrides["compare_run"]).resolve()) if overrides.get("compare_run") else None}

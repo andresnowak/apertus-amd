@@ -49,6 +49,7 @@ def main() -> None:
     parser.add_argument("--cpu-bind")
     parser.add_argument("--distribution", help="Slurm block:<within-node policy>; defaults to the site setting")
     parser.add_argument("--cache-mode", choices=("auto", "cold", "warm"), default="auto")
+    parser.add_argument("--cache-generation", help="exact immutable generation required by a warm cache_probe")
     parser.add_argument("--cache-image", action="store_true",
                         help="stage or verify the pinned SquashFS under ./cache/images before launching")
     parser.add_argument("--compare-run", type=Path, help="compare validation results against a retained run")
