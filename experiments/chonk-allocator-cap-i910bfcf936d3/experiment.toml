@@ -1,0 +1,25 @@
+# Allocator component only: no model, training update, checkpoint, or shared cache.
+nodes = 1
+entrypoint = "pretrain_gpt.py"
+args = ["allocator-cap"]
+
+[source]
+repository = "git@github.com:boeschf/Megatron-LM-MoE.git"
+commit = "df473de1283eed0530e57aae1a402a6140d6abde"
+excluded_submodules = ["_research"]
+
+[image]
+store = "apertus-amd-images"
+sha256 = "910bfcf936d3f7a1dfd17dc560481cfeff6c5d9a7f5619c14f43b17348a28490"
+
+[environment]
+APERTUS_GPU_MEM_CAP_GIB = "0.25"
+PYTORCH_HIP_ALLOC_CONF = "expandable_segments:True"
+
+[procedure]
+kind = "probe"
+gpu_identity_timeout = 600
+startup_trace = true
+timeout = 300
+validation = "../validation/chonk_startup_components.py"
+launch_blocked = "GPU allocator cap component requires exact one-shot approval."

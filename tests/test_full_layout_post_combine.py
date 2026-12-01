@@ -8,6 +8,7 @@ from pathlib import Path
 from queue import Queue
 import runpy
 import tarfile
+import tomllib
 from types import SimpleNamespace
 
 import pytest
@@ -138,7 +139,8 @@ def update2_plan(name):
     return p
 
 
-@pytest.mark.parametrize("name", V["UPDATE2_DIAGNOSTICS"])
+@pytest.mark.parametrize("name", [name for name in V["UPDATE2_DIAGNOSTICS"]
+                                 if name not in V["EAGER_TRAINING_PROFILES"]])
 def test_update2_trace_pins_generation_and_measurement_only_recipe(name, tmp_path):
     p = update2_plan(name)
     assert V["timing_screen_profile"](p)
@@ -158,6 +160,108 @@ def test_update2_trace_pins_generation_and_measurement_only_recipe(name, tmp_pat
         mutate(changed)
         with pytest.raises(ValueError, match="timing screen inputs"):
             V["timing_screen_profile"](changed)
+
+
+@pytest.mark.parametrize("name", [name for name in V["EAGER_TRAINING_PROFILES"] if name != V["EAGER_PERFORMANCE"]])
+def test_full_eager_training_pins_geometry_and_cache_policy(name, tmp_path):
+    reference = update2_plan(V["UPDATE2_PP0_RELIEF"])
+    r = reference["resources"]
+    path = ROOT / "experiments" / name
+    options = dict(site=ROOT / "config.toml", submit=True, gpus_per_node=4, cpus_per_task=48,
+                   cpu_bind=r["cpu_bind"], time=r["time"], cache_image=True,
+                   reservation=r["reservation"], exclude=r["exclude"], nodelist=r["nodelist"])
+    seed = name == V["UPDATE2_EAGER_SEED"]
+    warm = name == V["UPDATE2_EAGER"]
+    policy = (dict(cache_mode="warm", cache_generation=V["UPDATE2_EAGER_GENERATION"])
+              if warm else dict(cache_mode="cold"))
+    p = resolve(path, **policy, **options)
+    p["source_snapshot"] = dict(zip(("tree", "sha256", "manifest_sha256"),
+                                    V["UPDATE2_EAGER_SNAPSHOT"])) | {"directory": str(tmp_path / "source")}
+    assert V["timing_screen_profile"](p)
+    expected_args = reference["args"] + [V["UPDATE2_EAGER_FLAG"]]
+    if seed:
+        expected_args[expected_args.index("--train-iters") + 1] = "1"
+    assert p["args"] == expected_args
+    for key in ("resources", "environment", "prepare", "image", "scratch_root"):
+        assert p[key] == reference[key]
+    mounts = tomllib.loads(edf(p, tmp_path))["mounts"]
+    assert [m.split(":", 1)[1] for m in mounts if ":/apertus/cache" in m] == (
+        ["/apertus/cache"] if seed else ["/apertus/cache:ro"] if warm else [])
+    with pytest.raises(ValueError, match="launch blocked"):
+        run(p)
+    for change in (
+        lambda x: x["args"].remove(V["UPDATE2_EAGER_FLAG"]),
+        lambda x: x["args"].append(V["UPDATE2_EAGER_FLAG"]),
+        lambda x: x["args"].__setitem__(x["args"].index("--train-iters") + 1, "2" if seed else "1"),
+        lambda x: x["procedure"].update(kind="probe" if warm or seed else "cache_probe"),
+        lambda x: x["environment"].update(APERTUS_GPU_MEM_CAP_GIB="72"),
+        lambda x: x["cache"].update(generation=V["UPDATE2_TRACE_GENERATION"]),
+        lambda x: x["source_snapshot"].update(manifest_sha256=V["POST_COMBINE_MANIFEST"]),
+        lambda x: x["source"].update(commit=V["POST_COMBINE_SOURCE"]),
+    ):
+        changed = deepcopy(p)
+        change(changed)
+        with pytest.raises(ValueError, match="eager NCCL flag|timing screen inputs|update count"):
+            V["timing_screen_profile"](changed)
+    if warm or seed:
+        wrong_policy = (dict(cache_mode="cold") if warm else
+                        dict(cache_mode="warm", cache_generation=V["UPDATE2_EAGER_GENERATION"]))
+        wrong_mode = resolve(path, **wrong_policy, **options)
+        wrong_mode["source_snapshot"] = p["source_snapshot"]
+        with pytest.raises(ValueError, match="timing screen inputs"):
+            V["timing_screen_profile"](wrong_mode)
+    else:
+        with pytest.raises(ValueError, match="no comparison or shared cache"):
+            resolve(path, cache_mode="warm", **options)
+    if warm:
+        with pytest.raises(ValueError, match="exact cache generation"):
+            resolve(path, cache_mode="warm", **options)
+    for rank in range(64):
+        local, node = rank % 4, rank // 4
+        assert V["verify_ck_prewarm_inputs"](p, rank, dict(
+            LOCAL_RANK=str(local), SLURM_NODEID=str(node),
+            XDG_CACHE_HOME=f"/dev/shm/apertus-amd/review-{node}/probe/cache-{rank}/xdg",
+        ))[0] == local
+
+
+def test_eager_performance_pins_warm_generation_and_disables_step_diagnostics(tmp_path):
+    reference = update2_plan(V["UPDATE2_PP0_RELIEF"])
+    r = reference["resources"]
+    path = ROOT / "experiments" / V["EAGER_PERFORMANCE"]
+    p = resolve(path, site=ROOT / "config.toml", submit=True, gpus_per_node=4, cpus_per_task=48,
+                cpu_bind=r["cpu_bind"], time=V["EAGER_PERFORMANCE_TIME"], cache_image=True,
+                reservation=r["reservation"], exclude=r["exclude"], nodelist=r["nodelist"],
+                cache_mode="warm", cache_generation=V["UPDATE2_EAGER_GENERATION"])
+    p["source_snapshot"] = dict(zip(("tree", "sha256", "manifest_sha256"), V["UPDATE2_EAGER_SNAPSHOT"]))
+    p["source_snapshot"]["directory"] = str(tmp_path / "source")
+    assert V["timing_screen_profile"](p)
+    args = reference["args"] + [V["UPDATE2_EAGER_FLAG"]]
+    args[args.index("--train-iters") + 1] = "60"
+    assert p["args"] == args
+    assert p["resources"] == r | {"time": "12:00:00"}
+    assert not ({"memory_telemetry", "scratch_telemetry", "checkpoint"} & p["procedure"].keys())
+    assert "/apertus/cache:ro" in edf(p, tmp_path)
+    with pytest.raises(ValueError, match="launch blocked"):
+        run(p)
+    for change in (
+        lambda x: x["args"].append("--profile"),
+        lambda x: x["procedure"].update(memory_telemetry=True),
+        lambda x: x["procedure"].update(timeout=2700),
+        lambda x: x["resources"].update(time="01:00:00"),
+        lambda x: x["resources"].pop("nodelist"),
+        lambda x: x["cache"].update(generation=V["UPDATE2_TRACE_GENERATION"]),
+        lambda x: x["cache"].update(mode="cold"),
+    ):
+        changed = deepcopy(p)
+        change(changed)
+        with pytest.raises(ValueError, match="timing screen inputs|performance allocation bound"):
+            V["timing_screen_profile"](changed)
+    for rank in range(64):
+        local, node = rank % 4, rank // 4
+        assert V["verify_ck_prewarm_inputs"](p, rank, dict(
+            LOCAL_RANK=str(local), SLURM_NODEID=str(node),
+            XDG_CACHE_HOME=f"/dev/shm/apertus-amd/review-{node}/probe/cache-{rank}/xdg",
+        ))[0] == local
 
 
 @pytest.mark.parametrize(("reference", "name", "layout"), [
@@ -350,8 +454,8 @@ def test_timing_screen_rejects_unmatched_inputs(change):
         V["timing_screen_profile"](p)
 
 
-def timing_sample(i, seconds, *, skip=0, loss="12.7"):
-    return (f" iteration {i:8d}/       4 | consumed samples: {4096*i} |"
+def timing_sample(i, seconds, *, skip=0, loss="12.7", steps=4):
+    return (f" iteration {i:8d}/{steps:8d} | consumed samples: {4096*i} |"
             f" elapsed time per iteration (ms): {1000*seconds:.1f} |"
             f" tokens per sec per GPU: {262144/seconds:.2f} | global batch size: 4096 |"
             f" lm loss: {loss} | grad norm: 2.683 | number of skipped iterations: {skip} |"
@@ -367,6 +471,23 @@ def test_timing_screen_retains_slow_samples_and_rejects_bad_records():
                 [lines[0], timing_sample(2, 218, loss="nan"), *lines[2:]]):
         with pytest.raises(ValueError, match="timing"):
             parse("\n".join(bad))
+
+
+def test_performance_windows_keep_both_endpoints_and_slow_samples():
+    slow = {11: 1200, 26: 1000, 45: 1400, 60: 1300}
+    lines = [timing_sample(i, slow.get(i, 500), steps=60) for i in range(1, 61)]
+    rows = V["timing_screen_samples"]("\n".join(lines), 60)
+    assert len(rows) == 60
+    result = V["performance_windows"](rows)
+    assert set(result) == {"11-26", "45-60"}
+    for name, total, maximum in (("11-26", 14 * 500 + 1200 + 1000, 1200),
+                                 ("45-60", 14 * 500 + 1400 + 1300, 1400)):
+        w = result[name]
+        assert w["updates"] == 16 and w["seconds_per_update"]["max"] == maximum
+        assert w["seconds_per_update"]["mean"] == total / 16
+        assert w["aggregate_tokens_per_second_per_gpu"] == 16 * 262144 / total
+    with pytest.raises(ValueError, match="all 60 samples"):
+        V["performance_windows"](rows[:-1])
 
 
 @pytest.mark.parametrize("failure", [None, "skip", "save", "exit", "rerun", "discard", "load"])

@@ -23,6 +23,46 @@ def test_rank_mapping_preserves_slurm_local_rank_with_all_gpus_visible():
         runtime.rank_environment(env, 1)
 
 
+@pytest.mark.parametrize("error", [None, FileNotFoundError, PermissionError])
+def test_buddyinfo_records_one_snapshot_per_node(tmp_path, monkeypatch, error):
+    sample = "Node 0, zone   Normal     10 4 2\n"
+    reads = []
+    read_text = Path.read_text
+
+    def read(path, *args, **kwargs):
+        if path != Path("/proc/buddyinfo"):
+            return read_text(path, *args, **kwargs)
+        reads.append(path)
+        if error is not None:
+            raise error("proc fixture")
+        return sample
+
+    monkeypatch.setattr(Path, "read_text", read)
+    runtime.record_buddyinfo(tmp_path, 5, 1, local_rank=1)
+    assert not reads and not list(tmp_path.iterdir())
+    runtime.record_buddyinfo(tmp_path, 4, 1, local_rank=0)
+    assert reads == [Path("/proc/buddyinfo")]
+    header, body = (tmp_path / "buddyinfo-4.txt").read_text().split("\n", 1)
+    assert header.startswith("# rank 4 node 1 host ")
+    assert body == (sample if error is None else "# unavailable: proc fixture\n")
+
+
+def test_buddyinfo_write_failure_does_not_abort_startup(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(Path, "read_text", lambda _: "node telemetry\n")
+    runtime.record_buddyinfo(tmp_path / "missing", 4, 1, local_rank=0)
+    assert "could not record buddyinfo-4.txt" in capsys.readouterr().err
+
+
+def test_buddyinfo_preserves_interruption(tmp_path, monkeypatch):
+    def interrupted(_):
+        raise InterruptedError("signal 15")
+
+    monkeypatch.setattr(Path, "read_text", interrupted)
+    with pytest.raises(InterruptedError, match="signal 15"):
+        runtime.record_buddyinfo(tmp_path, 4, 1, local_rank=0)
+    assert not list(tmp_path.iterdir())
+
+
 def test_all_rank_agreement_and_failure_propagation(tmp_path):
     with ThreadPoolExecutor(max_workers=8) as executor:
         results = list(executor.map(lambda rank: runtime.exchange(tmp_path, "ready", rank, 8,

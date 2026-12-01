@@ -80,24 +80,83 @@ def test_training_exit_stops_sampler_and_retains_outcome(trace, monkeypatch, tmp
     assert (tmp_path / 'memory-0.jsonl').read_text()
 
 
-def test_sampler_error_is_not_reported_as_success(trace, monkeypatch, tmp_path):
+def test_sampler_recovers_after_snapshot_error_without_passing_validation(trace, monkeypatch, tmp_path):
+    output = tmp_path / 'output'
+    output.mkdir()
+    (tmp_path / 'resolved.json').write_text(json.dumps({
+        'resources': {'nodes': 1, 'gpus_per_node': 1}, 'environment': {}}))
     monkeypatch.setenv('RANK', '0')
     monkeypatch.setenv('LOCAL_RANK', '0')
     monkeypatch.setitem(sys.modules, 'torch', SimpleNamespace(__version__='stub'))
     monkeypatch.setattr(trace, 'cgroup_paths', lambda: [])
     monkeypatch.setattr(trace, 'train', lambda *a: None)
+    intervals = []
+    stop_after = iter([False, True])
+
+    def wait(seconds):
+        intervals.append(seconds)
+        return next(stop_after)
+
+    # Drive two worker iterations without waiting ten seconds between samples.
+    monkeypatch.setattr(trace, 'threading', SimpleNamespace(
+        Event=lambda: SimpleNamespace(wait=wait, set=lambda: None), Thread=threading.Thread))
+    cache_attempts = []
+    sample = {'gpu': {'reserved_bytes.all.peak': 1}}
 
     def snapshot(*args, include_cache):
-        if include_cache:
+        if threading.current_thread() is not threading.main_thread():
+            cache_attempts.append(include_cache)
+        if len(cache_attempts) == 1:
             raise OSError('cannot sample')
-        return {'gpu': {'reserved_bytes.all.peak': 1}}
+        return sample
 
     monkeypatch.setattr(trace, 'snapshot', snapshot)
     with pytest.raises(RuntimeError, match='cannot sample'):
+        trace.trace_training(output, tmp_path, 'train.py', [])
+    gap, recovered = [json.loads(line) for line in (output / 'memory-0.jsonl').read_text().splitlines()]
+    assert isinstance(gap['time'], (int, float)) and 'cannot sample' in gap['sample_error']
+    assert recovered == sample
+    assert cache_attempts == [True, True] and intervals == [10, 10]
+    end = json.loads((output / 'memory-end-0.json').read_text())
+    assert end['training_completed'] and end['sampler_errors'] == [gap['sample_error']]
+    with pytest.raises(ValueError, match='incomplete memory telemetry'):
+        trace.check(tmp_path)
+
+
+def test_sampler_write_failure_is_reported(trace, monkeypatch, tmp_path):
+    monkeypatch.setenv('RANK', '0')
+    monkeypatch.setenv('LOCAL_RANK', '0')
+    monkeypatch.setitem(sys.modules, 'torch', SimpleNamespace(__version__='stub'))
+    monkeypatch.setattr(trace, 'cgroup_paths', lambda: [])
+    monkeypatch.setattr(trace, 'train', lambda *a: None)
+    monkeypatch.setattr(trace, 'snapshot', lambda *a, **k: {'gpu': {'reserved_bytes.all.peak': 1}})
+    open_path = Path.open
+
+    def fail_write(_):
+        raise OSError('cannot write trace')
+
+    @contextmanager
+    def broken_stream():
+        yield SimpleNamespace(write=fail_write)
+
+    def open_fixture(path, *args, **kwargs):
+        if path == tmp_path / 'memory-0.jsonl':
+            return broken_stream()
+        return open_path(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', open_fixture)
+    with pytest.raises(RuntimeError, match='cannot write trace'):
         trace.trace_training(tmp_path, tmp_path, 'train.py', [])
+    end = json.loads((tmp_path / 'memory-end-0.json').read_text())
+    assert end['training_completed']
+    assert len(end['sampler_errors']) == 1 and 'cannot write trace' in end['sampler_errors'][0]
 
 
-def test_check_rejects_missing_rank_and_conflicting_override(trace, tmp_path):
+@pytest.mark.parametrize(('key', 'override'), [
+    ('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:False'),
+    ('TORCHDYNAMO_DISABLE', '1'),
+])
+def test_check_rejects_missing_rank_and_conflicting_override(trace, tmp_path, key, override):
     output = tmp_path / 'output'
     output.mkdir()
     env = {'PYTORCH_HIP_ALLOC_CONF': 'expandable_segments:True', 'TORCH_COMPILE_DISABLE': '1',
@@ -116,7 +175,7 @@ def test_check_rejects_missing_rank_and_conflicting_override(trace, tmp_path):
     (output / 'memory-end-1.json').write_text(json.dumps(end))
     trace.check(tmp_path)
     assert json.loads((output / 'checks.json').read_text())['numerical_validation'] == 'not requested'
-    env['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:False'
+    env[key] = override
     (output / 'memory-start-1.json').write_text(json.dumps({'environment': env, 'hostname': 'node'}))
     with pytest.raises(ValueError, match='confounding'):
         trace.check(tmp_path)

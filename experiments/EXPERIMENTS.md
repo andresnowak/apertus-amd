@@ -492,6 +492,52 @@ The [guarded matched trace pair](chonk-swissai-resident-fnuz-i910bfcf936d3/EXECU
 The rebalanced layout shrinks both PP1 chunks but adds work to PP0 and PP3, so the comparison measures the worst observed pressure across all four stages.
 Rebalanced job `770931` reduced the worst observed update-1 memory pressure but still stalled and produced HSA warnings in update 2.
 The [guarded PP0-relief follow-up](chonk-swissai-resident-fnuz-i910bfcf936d3/EXECUTION.md#pp0-relief-one-layer-follow-up-prepared-for-cpu-verification) moves just layer 25 from PP0 to PP1 to test whether it improves the new PP0 bottleneck without moving the worst pressure back to PP1.
+The [eager NCCL initialization probe](chonk-eager-nccl-init-i910bfcf936d3/experiment.toml) checks rank-device binding and exact world, pipeline, and expert all-reduces on two MI300A nodes using the signed `chunk-opt` source.
+Job `771431` passed on all eight ranks, retained real node-lead `buddyinfo` snapshots from both hosts, and was `COMPLETED` in 1:37.
+The process-group initialization call took 21.88–22.26 seconds across the eight ranks; no matched disabled-arm comparison was run.
+The separate [allocator cap probe](chonk-allocator-cap-i910bfcf936d3/experiment.toml) checks that the signed cap helper permits a small allocation and rejects one bounded 512 MiB request with a Python allocator OOM under a 256 MiB cap.
+Job `771435` passed on all four ranks and was `COMPLETED` in 1:10.
+Each rank completed the 1 MiB allocation and reported `256.00 MiB allowed` when rejecting the 512 MiB request, despite 127.83 GiB reported free on its device.
+Both run through the telemetry backport branch and require node-lead `buddyinfo` receipts, but do not train, checkpoint, or share compiler caches.
+These probes qualify component behavior only, not full-layout memory headroom, startup speedup, or HSA fault resolution.
+The [guarded eager NCCL cache seed](chonk-native-fnuz-update2-eager-seed-i910bfcf936d3/experiment.toml) runs one cold, checkpoint-free update at the full 42-layer, 64-rank, S4096/MBS2/GBS4096 geometry with the PP0-relief layout and mock data.
+The previous warm generation is keyed to a different Megatron archive, so the seed uses the signed eager-init archive and can publish a new immutable generation only after the training checks pass.
+It keeps the allocator cap off, signed FLA backward, per-node verified CK with private rank copies, native FNUZ, and the existing overlap and recompute settings.
+The approved seed was submitted once as job `771588` on the 16 pinned `cscs` hosts.
+The [frozen run](../artifacts/experiment-data/runs/chonk-native-fnuz-update2-eager-seed-i910bfcf936d3/20261201T161225Z-ae883c30/) was verified and the launch guard restored.
+Slurm reported `COMPLETED` in 19:44; all 64 ranks passed, with one finite unskipped update in 878.146 s (loss 12.6859, grad norm 2.682).
+The verified new generation `c8c6a9da570a0897de638e795da0a4f8bf82fd5a48939b4134a6c30c27562362` contains 419 portable Triton objects in 3,355 files and 95,575,898 logical bytes.
+The previous generation's payload and manifest are unchanged.
+The separately guarded [two-update warm diagnostic](chonk-native-fnuz-update2-eager-i910bfcf936d3/experiment.toml) pins the new generation, requires verified private copies from a read-only mount on all ranks, and starts training from scratch with no checkpoint, fallback, or republishing.
+This removes a fully cold start from the comparison with `771029`, but different cache payloads and runtime tooling still prevent a strictly matched eager on/off comparison.
+The warm diagnostic was submitted once as job `771614` on the same 16 pinned `cscs` hosts.
+The [frozen run](../artifacts/experiment-data/runs/chonk-native-fnuz-update2-eager-i910bfcf936d3/20261201T164529Z-3a4fed69/) was verified and the launch guard restored.
+Slurm reported `COMPLETED` in 24:03 and the rank-zero result and validator passed all 64 ranks.
+Updates 1 and 2 were finite and unskipped, at 456.4969 s and 570.8224 s, with losses 12.68589 and 12.68363 and gradient norms 2.682 and 2.680.
+All ranks verified the pinned cache payload, publication was disabled, and the payload and manifest checksums remained unchanged.
+No HSA or OOM errors were found in the checked rank and Slurm logs; the update-2 failure did not reproduce in this run.
+The result SHA-256 is `8efaf54aa442f62399308634a872aaa1b99255ecc2752bdd7c962d20298ea36c`.
+This is one successful two-update diagnostic, not proof of the failure mechanism, checkpoint/restart, or steady-state throughput.
+The [guarded cold two-update follow-up](chonk-native-fnuz-update2-eager-cold-i910bfcf936d3/experiment.toml) keeps the same training arguments and workload telemetry as `771614`, with eager NCCL enabled and the allocator cap unset.
+It starts with private compiler caches and no shared cache mount, hydration, or publication; the pinned image and per-node verified CK build remain unchanged.
+This tests whether the two-update result also holds without the portable warm cache.
+The cold follow-up was submitted once as job `771621` on the same 16 pinned `cscs` hosts.
+The [frozen run](../artifacts/experiment-data/runs/chonk-native-fnuz-update2-eager-cold-i910bfcf936d3/20261201T173823Z-b64ab4a2/) was verified and the launch guard restored.
+Slurm reported `COMPLETED` in 29:40 and the rank-zero result and validator passed all 64 ranks.
+Updates 1 and 2 were finite and unskipped, at 877.9022 s and 743.9159 s, with losses 12.68586 and 12.68366 and gradient norms 2.682 and 2.680.
+The result confirmed a cold run with no selected generation or publication, and the warm payload and manifest checksums remained unchanged.
+No HSA or OOM errors were found in the checked rank and Slurm logs.
+The result SHA-256 is `6f9492de2f910b1d3b9194bea9e076a519975cdab1859c94038f41dcee834c84`.
+The two-update pass therefore did not require portable cache hydration, but the cold and warm passes do not isolate eager NCCL as the cause or qualify steady-state throughput.
+The [guarded warm 60-update performance run](chonk-native-fnuz-eager-performance-i910bfcf936d3/experiment.toml) keeps the eager PP0-relief geometry, image, workload environment, and pinned read-only cache of `771614`.
+It removes the per-schedule trace and host-memory and scratch samplers, retains startup and native iteration logging, and runs without checkpointing, profiling, cold fallback, or cache publication.
+It is a first performance measurement while checkpoint/restart is deferred, not throughput qualification.
+The validator retains all 60 samples, reports both complete windows 11–26 and 45–60 with no trimming, and separates startup and cache evidence.
+The approved performance run was submitted once as job `771648` on the same 16 pinned `cscs` hosts.
+The [frozen run](../artifacts/experiment-data/runs/chonk-native-fnuz-eager-performance-i910bfcf936d3/20261201T181812Z-8710e213/) was verified and the launch guard restored.
+The user stopped `771648` after update 26; Slurm recorded `CANCELLED` at 23:22:33 UTC after 5:04:14.
+The retained iteration log contains 26 finite, unskipped updates, and the complete 11–26 window gives 363.62 aggregate tokens/s/GPU (median 727.68 s/update, range 549.24–813.00 s).
+All 16 samples are included; this is an early-window baseline, not a completed 60-update run or a qualified throughput result.
 The [reduced 24-layer dense-head fit probe](chonk-reduced24-native-fnuz-dense-fit-i910bfcf936d3/experiment.toml) keeps the original full batch and parallel degrees but uses the signed source before output chunking and FC1 replay.
 Job `760023` failed the startup GPU identity rendezvous before training; reduced-model fit was not tested.
 It is guarded against relaunch and cannot establish full Chonk fit.
