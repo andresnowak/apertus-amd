@@ -265,6 +265,19 @@ Set an entry in your site's `[image_stores]` table to `$IMAGE_STORE`, then set t
 To publish the base for collective tests, pass its three output files to the same publisher and select its checksum in the collective experiment.
 Publication verifies artifact integrity; GPU and multi-node correctness require running the workloads described above.
 
+### Register an externally imported image
+
+For a SquashFS you already imported, `scripts/register-image.py` uses the same publisher and adds the store to an existing site file:
+
+```bash
+./scripts/register-image.py "$IMPORTED_IMAGE" --reference "$REGISTRY_REFERENCE" \
+  --store-name imported --store "$IMAGE_STORE" --site local.toml
+```
+
+Keep `publish.py` beside this helper.
+The command prints the published image's SHA-256 and leaves the input image in place.
+The registry reference is caller-supplied provenance; the helper does not verify that the SquashFS came from that reference.
+
 ### Combined build and publish
 
 `scripts/build-publish.py` combines both stages in a temporary workspace, removes it after success, and retains it on failure:
