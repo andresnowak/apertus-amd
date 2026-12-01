@@ -535,6 +535,9 @@ It is a first performance measurement while checkpoint/restart is deferred, not 
 The validator retains all 60 samples, reports both complete windows 11–26 and 45–60 with no trimming, and separates startup and cache evidence.
 The approved performance run was submitted once as job `771648` on the same 16 pinned `cscs` hosts.
 The [frozen run](../artifacts/experiment-data/runs/chonk-native-fnuz-eager-performance-i910bfcf936d3/20261201T181812Z-8710e213/) was verified and the launch guard restored.
+The user stopped `771648` after update 26; Slurm recorded `CANCELLED` at 23:22:33 UTC after 5:04:14.
+The retained iteration log contains 26 finite, unskipped updates, and the complete 11–26 window gives 363.62 aggregate tokens/s/GPU (median 727.68 s/update, range 549.24–813.00 s).
+All 16 samples are included; this is an early-window baseline, not a completed 60-update run or a qualified throughput result.
 The [reduced 24-layer dense-head fit probe](chonk-reduced24-native-fnuz-dense-fit-i910bfcf936d3/experiment.toml) keeps the original full batch and parallel degrees but uses the signed source before output chunking and FC1 replay.
 Job `760023` failed the startup GPU identity rendezvous before training; reduced-model fit was not tested.
 It is guarded against relaunch and cannot establish full Chonk fit.
