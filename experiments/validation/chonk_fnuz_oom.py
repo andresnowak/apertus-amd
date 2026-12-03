@@ -72,7 +72,9 @@ UPDATE2_EAGER = "chonk-native-fnuz-update2-eager-i910bfcf936d3"
 UPDATE2_EAGER_SEED = "chonk-native-fnuz-update2-eager-seed-i910bfcf936d3"
 UPDATE2_EAGER_COLD = "chonk-native-fnuz-update2-eager-cold-i910bfcf936d3"
 EAGER_PERFORMANCE = "chonk-native-fnuz-eager-performance-i910bfcf936d3"
-EAGER_TRAINING_PROFILES = (UPDATE2_EAGER, UPDATE2_EAGER_SEED, UPDATE2_EAGER_COLD, EAGER_PERFORMANCE)
+EAGER_PERFORMANCE_FC1_OFF = "chonk-native-fnuz-eager-performance-fc1-off-i910bfcf936d3"
+EAGER_PERFORMANCE_PROFILES = (EAGER_PERFORMANCE, EAGER_PERFORMANCE_FC1_OFF)
+EAGER_TRAINING_PROFILES = (UPDATE2_EAGER, UPDATE2_EAGER_SEED, UPDATE2_EAGER_COLD, *EAGER_PERFORMANCE_PROFILES)
 EAGER_PERFORMANCE_STEPS = 60
 EAGER_PERFORMANCE_TIMEOUT = 41_400
 EAGER_PERFORMANCE_TIME = "12:00:00"
@@ -679,7 +681,7 @@ def verify_ck_prewarm_inputs(settings, rank, env):
             or settings["scratch_root"] != scratch
              or (settings["cache"]["mode"] != "cold" and not timing_screen_profile(settings))
              or settings["procedure"]["timeout"] != (
-                 EAGER_PERFORMANCE_TIMEOUT if settings.get("experiment") == EAGER_PERFORMANCE else 2700)
+                 EAGER_PERFORMANCE_TIMEOUT if settings.get("experiment") in EAGER_PERFORMANCE_PROFILES else 2700)
              or settings["cache"]["timeout"] != 300
             or settings["resources"]["nodes"] != WORLD // 4 or settings["resources"]["gpus_per_node"] != 4
             or rank % 4 != local or rank // 4 != int(env["SLURM_NODEID"])
@@ -4203,7 +4205,8 @@ def wrap_pp1_kda_backward(original, completion, evidence):
 def timing_screen_profile(frozen):
     """Pin the accepted one-update workload except for timing-only settings and length."""
     name = frozen.get("experiment")
-    if name not in (TIMING_SCREEN, TIMING_CACHE_SEED, TIMING_CACHE_WARM, EAGER_PERFORMANCE, *UPDATE2_DIAGNOSTICS):
+    if name not in (TIMING_SCREEN, TIMING_CACHE_SEED, TIMING_CACHE_WARM, *EAGER_PERFORMANCE_PROFILES,
+                    *UPDATE2_DIAGNOSTICS):
         return False
 
     def digest(value):
@@ -4212,10 +4215,10 @@ def timing_screen_profile(frozen):
     args = frozen["args"].copy()
     diagnostic = name in UPDATE2_DIAGNOSTICS
     eager = name in EAGER_TRAINING_PROFILES
-    performance = name == EAGER_PERFORMANCE
+    performance = name in EAGER_PERFORMANCE_PROFILES
     seed = name in (TIMING_CACHE_SEED, UPDATE2_EAGER_SEED)
     steps = EAGER_PERFORMANCE_STEPS if performance else 1 if seed else 2 if diagnostic else TIMING_SCREEN_STEPS
-    warm = name in (TIMING_CACHE_WARM, EAGER_PERFORMANCE) or (diagnostic and not seed and name != UPDATE2_EAGER_COLD)
+    warm = performance or name == TIMING_CACHE_WARM or (diagnostic and not seed and name != UPDATE2_EAGER_COLD)
     mode = "warm" if warm else "cold"
     kind = "probe" if name in (TIMING_SCREEN, UPDATE2_EAGER_COLD) else "cache_probe"
     generation = frozen["cache"].get("generation")
@@ -4235,6 +4238,11 @@ def timing_screen_profile(frozen):
         if args.count(UPDATE2_EAGER_FLAG) != 1:
             raise ValueError("expected exactly one eager NCCL flag")
         args.remove(UPDATE2_EAGER_FLAG)
+    if name == EAGER_PERFORMANCE_FC1_OFF:
+        if replay_requested(args) or args.count(POST_COMBINE_FLAG) != 1:
+            raise ValueError("FC1-off performance requires no FC1 replay and unchanged post-combine replay")
+        # Verify the exact one-flag difference against the canonical training argv.
+        args.insert(args.index(POST_COMBINE_FLAG), REPLAY_FLAG)
     if args.count("--train-iters") != 1 or option(args, "--train-iters") != str(steps):
         raise ValueError("unexpected timing screen update count")
     args[args.index("--train-iters") + 1] = "1"
@@ -4259,7 +4267,7 @@ def timing_screen_profile(frozen):
             or frozen["cache"]["mode"] != mode or frozen["scratch_root"] != "/dev/shm/apertus-amd"
             or (mode == "warm" and not re.fullmatch(r"[0-9a-f]{64}", generation or ""))
             or (diagnostic and not eager and generation != UPDATE2_TRACE_GENERATION)
-            or (name in (UPDATE2_EAGER, EAGER_PERFORMANCE) and generation != UPDATE2_EAGER_GENERATION)
+            or ((performance or name == UPDATE2_EAGER) and generation != UPDATE2_EAGER_GENERATION)
             or (mode == "cold" and "generation" in frozen["cache"])
             or {k: v for k, v in p.items() if k != "launch_blocked"} != expected
             or phases(frozen, Path("/apertus/output")) != [
@@ -4542,7 +4550,7 @@ def check_timing_screen(run):
     steps = int(option(frozen["args"], "--train-iters"))
     generation = frozen["cache"].get("generation")
     diagnostic = frozen["experiment"] in UPDATE2_DIAGNOSTICS
-    performance = frozen["experiment"] == EAGER_PERFORMANCE
+    performance = frozen["experiment"] in EAGER_PERFORMANCE_PROFILES
     if performance:
         scope = "first unprofiled 60-update warm measurement; repeat required for qualification"
     elif frozen["experiment"] == UPDATE2_EAGER_SEED:

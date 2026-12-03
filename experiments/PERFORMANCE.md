@@ -75,6 +75,24 @@ Aggregate throughput is total tokens per GPU divided by total measured update ti
 The [retained iteration log](../artifacts/experiment-data/runs/chonk-native-fnuz-eager-performance-i910bfcf936d3/20261201T181812Z-8710e213/output/rank-63.log) contains 26 finite, unskipped updates before user-requested cancellation at 23:22:33 UTC after 5:04:14.
 This is an early-window baseline from one run; the 45–60 window and a matched repeat were not measured.
 
+#### Revisit memory-saving work after eager initialization
+
+The older PP0-relief job `771029` had early update-2 HSA warnings and a Slurm-reported step OOM kill, but the first fault is not established.
+The same layout completed two updates with eager NCCL in both the warm `771614` and cold `771621` runs, so portable cache hydration was not required for that pass.
+The successful runs still reached sampled update-2 PP1 node minima of 4.66 GiB warm and 3.90 GiB cold `MemAvailable`, with sampled maximum PyTorch reservation of 77.35 and 77.62 GiB per rank on that stage, respectively.
+These are separate host and allocator measurements, not a safe budget for restoring activations.
+
+| Candidate | Reason to revisit | Evidence to carry forward |
+|---|---|---|
+| Disable FC1 replay only | Removes the extra native FC1 GEMM per nonempty expert group in backward without changing the six required GEMMs or the saved operand's precision. | Two outstanding forwards in the component test saved 527 MiB with replay; measure the full-layout cost of retaining the FNUZ operands. |
+| Disable local BF16 post-combine replay only | Removes a repeated latent projection and shared-expert add, not a replay of the EP exchange. | Replay saved about 2.95 GiB/GPU at the earlier full-layout PP1 fill boundary; reassess under the current placement rather than assuming the saving vanished. |
+| Revisit LM-head chunking separately | The current path repeats the output projection in backward and splits the output-weight gradient across vocabulary tiles. | Chunking cut isolated incremental peak from 9.24 to 4.06 GiB, and prior dense-head training showed severe final-stage host pressure; the signed source caps nonzero chunks at 512, so larger chunks require a separately signed, numerically checked change. |
+| Profile stage balance before moving layers | The old layout was changed primarily for memory; the matched one-update timings did not establish an improvement in throughput. | The old rebalance lowered the worst sampled fill allocation from 60.92 to 53.43 GiB and shifted the memory bottleneck; use separate stage timing and headroom evidence rather than reverting it by default. |
+
+The user opted to skip the preliminary fit diagnostic and measure FC1-off directly in an unprofiled warm 60-update run on the same 16 hosts as `771648`, with no added telemetry.
+Use the same pinned read-only cache generation as an input, but retain existing compiler logs because changing the execution path can change cache hits.
+Compare complete windows only, with 11–26 as the common window against `771648`; do not combine rollbacks before checking the first result.
+
 ### Architecture and kernel constraints
 
 For source `1072583a9632`, unchanged KDA Chonk requires TP1 on both AMD and NVIDIA.

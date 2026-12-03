@@ -162,7 +162,8 @@ def test_update2_trace_pins_generation_and_measurement_only_recipe(name, tmp_pat
             V["timing_screen_profile"](changed)
 
 
-@pytest.mark.parametrize("name", [name for name in V["EAGER_TRAINING_PROFILES"] if name != V["EAGER_PERFORMANCE"]])
+@pytest.mark.parametrize("name", [name for name in V["EAGER_TRAINING_PROFILES"]
+                                 if name not in V["EAGER_PERFORMANCE_PROFILES"]])
 def test_full_eager_training_pins_geometry_and_cache_policy(name, tmp_path):
     reference = update2_plan(V["UPDATE2_PP0_RELIEF"])
     r = reference["resources"]
@@ -224,10 +225,11 @@ def test_full_eager_training_pins_geometry_and_cache_policy(name, tmp_path):
         ))[0] == local
 
 
-def test_eager_performance_pins_warm_generation_and_disables_step_diagnostics(tmp_path):
+@pytest.mark.parametrize("name", V["EAGER_PERFORMANCE_PROFILES"])
+def test_eager_performance_pins_warm_generation_and_disables_step_diagnostics(name, tmp_path):
     reference = update2_plan(V["UPDATE2_PP0_RELIEF"])
     r = reference["resources"]
-    path = ROOT / "experiments" / V["EAGER_PERFORMANCE"]
+    path = ROOT / "experiments" / name
     p = resolve(path, site=ROOT / "config.toml", submit=True, gpus_per_node=4, cpus_per_task=48,
                 cpu_bind=r["cpu_bind"], time=V["EAGER_PERFORMANCE_TIME"], cache_image=True,
                 reservation=r["reservation"], exclude=r["exclude"], nodelist=r["nodelist"],
@@ -237,6 +239,9 @@ def test_eager_performance_pins_warm_generation_and_disables_step_diagnostics(tm
     assert V["timing_screen_profile"](p)
     args = reference["args"] + [V["UPDATE2_EAGER_FLAG"]]
     args[args.index("--train-iters") + 1] = "60"
+    fc1_off = name == V["EAGER_PERFORMANCE_FC1_OFF"]
+    if fc1_off:
+        args.remove(V["REPLAY_FLAG"])
     assert p["args"] == args
     assert p["resources"] == r | {"time": "12:00:00"}
     assert not ({"memory_telemetry", "scratch_telemetry", "checkpoint"} & p["procedure"].keys())
@@ -251,10 +256,12 @@ def test_eager_performance_pins_warm_generation_and_disables_step_diagnostics(tm
         lambda x: x["resources"].pop("nodelist"),
         lambda x: x["cache"].update(generation=V["UPDATE2_TRACE_GENERATION"]),
         lambda x: x["cache"].update(mode="cold"),
+        lambda x: x["args"].remove(V["POST_COMBINE_FLAG"]),
+        lambda x: (x["args"].append(V["REPLAY_FLAG"]) if fc1_off else x["args"].remove(V["REPLAY_FLAG"])),
     ):
         changed = deepcopy(p)
         change(changed)
-        with pytest.raises(ValueError, match="timing screen inputs|performance allocation bound"):
+        with pytest.raises(ValueError, match="timing screen inputs|performance allocation bound|FC1-off performance"):
             V["timing_screen_profile"](changed)
     for rank in range(64):
         local, node = rank % 4, rank // 4

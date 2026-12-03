@@ -538,6 +538,9 @@ The [frozen run](../artifacts/experiment-data/runs/chonk-native-fnuz-eager-perfo
 The user stopped `771648` after update 26; Slurm recorded `CANCELLED` at 23:22:33 UTC after 5:04:14.
 The retained iteration log contains 26 finite, unskipped updates, and the complete 11–26 window gives 363.62 aggregate tokens/s/GPU (median 727.68 s/update, range 549.24–813.00 s).
 All 16 samples are included; this is an early-window baseline, not a completed 60-update run or a qualified throughput result.
+The [guarded FC1-replay-off performance arm](chonk-native-fnuz-eager-performance-fc1-off-i910bfcf936d3/experiment.toml) requests the same warm, unprofiled 60-update workload with only `--moe-resident-fp8-fnuz-recompute-fc1` removed from the training arguments.
+Per user direction it goes straight to performance without a fit run or added telemetry and keeps the same pinned read-only cache input, but effective cache hits can differ with the branch of execution.
+Use the same 11–26 and 45–60 windows, report any incomplete windows separately, and compare only 11–26 against `771648` because that control was cancelled after update 26.
 The [reduced 24-layer dense-head fit probe](chonk-reduced24-native-fnuz-dense-fit-i910bfcf936d3/experiment.toml) keeps the original full batch and parallel degrees but uses the signed source before output chunking and FC1 replay.
 Job `760023` failed the startup GPU identity rendezvous before training; reduced-model fit was not tested.
 It is guarded against relaunch and cannot establish full Chonk fit.
