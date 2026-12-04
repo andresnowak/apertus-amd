@@ -1,0 +1,28 @@
+data_root = "artifacts/experiment-data"
+scratch_root = "/dev/shm/apertus-amd"
+
+[slurm]
+account = "csstaff"
+partition = "normal"
+nodes = 1
+gpus_per_node = 4
+cpus_per_node = 288
+memory_gb = 0 # Slurm: all allocatable memory.
+time = "01:00:00"
+# Daint GH200: four 72-core Grace NUMA domains, one per GH200 superchip GPU.
+cpu_bind = "map_ldom:0,1,2,3"
+distribution = "block:block"
+mpi = "pmix"
+network = "disable_rdzv_get"
+# Training uses the selected container, independently of the submitting shell's uenv.
+uenv_passthrough = "ignore"
+
+[environment]
+PMIX_MCA_psec = "native"
+
+[cache]
+max_gb = 16
+timeout = 300
+
+[image_stores]
+apertus-amd-images = "/capstor/store/cscs/cscs/public/team-ml/apertus-amd-images"

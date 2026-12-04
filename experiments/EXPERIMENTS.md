@@ -589,6 +589,36 @@ The baseline uses our explicit P2P-disabled transport setting, expandable segmen
 It adds a final checkpoint and zero data-loader workers to the reference's 26-update mock-data workload.
 This establishes a baseline on our stack; historical source/image identity and numerical equivalence to the reference remain unresolved.
 
+## GH200 Chonk batched-P2P reproduction
+
+[chonk-gh200-batched-p2p-nsys-mc9a43e7d5250-id04ec8ab6bd1](chonk-gh200-batched-p2p-nsys-mc9a43e7d5250-id04ec8ab6bd1/experiment.toml) runs AMD batched-P2P profile job `775429` on 16 Daint GH200 nodes / 64 GPUs for a speed comparison.
+It keeps the 10/10/11/11 PP4/VPP2 layout, EP16, microbatch 2, global batch 4096, eager NCCL, MoE expert-parallel overlap and batched pipeline transfers.
+The only training-argument change removes `--moe-fp8-dispatch-fnuz`: Hopper uses E4M3FN, not E4M3FNUZ.
+ROCm-only environment settings are dropped, and `NCCL_CUMEM_ENABLE=0` and `APERTUS_CUDA_STACK_LIMIT_RESET=1024` are added.
+Use the GH200 site file and a GH200 data root:
+
+```bash
+uv run --locked apertus run experiments/chonk-gh200-batched-p2p-nsys-mc9a43e7d5250-id04ec8ab6bd1 \
+  --site daint-gh200.toml --checkout "$MEGATRON" --data-root "$DATA_ROOT" \
+  --submit --time 01:45:00 --cache-mode cold
+```
+
+The data root must retain FLA commit `6c70d55` under `sources/`; the experiment pins that archive's manifest and the signed KDA backward file used by the AMD run.
+The Megatron source is `experiment/gh200-chonk-chunk-opt` in `andres-org/AMD-Megatron-LM-MoE`: commit `0aa4b4f0546b` plus three commits.
+The first enables resident FP8 experts on Hopper (SM90, E4M3FN) besides gfx942.
+The second gives Transformer Engine's non-grouped GEMMs one cuBLAS workspace per CUDA stream.
+TE shares one workspace per device, but the MoE overlap runs latent `fc2_latent_proj` GEMMs on the communication stream while the compute stream runs other TE GEMMs.
+On GH200 that sharing hung a compute-stream weight-gradient GEMM on one rank in update 1, and its peers then timed out in DeepEP dispatch.
+ROCm TE has the same single workspace, so AMD runs carry the same undefined behaviour.
+The third lowers the CUDA stack limit after each step: spilling FLA Triton autotune candidates otherwise leave about 3.5 GiB per GPU reserved.
+`NCCL_CUMEM_ENABLE=0` removes about 5 GiB per GPU of 2 MiB cuMem granules held by small NCCL buffers; without both memory changes the last stage runs out of memory in update 2.
+Image `d04ec8ab6bd1` is the CSCS CI build of `eth-cscs/alps-extended-images` PR 70 (`ded86ff5`, `Containerfile.megatron`), imported from JFrog by manifest digest.
+[validation/chonk_gh200_profile.py](validation/chonk_gh200_profile.py) captures steady calls 33–40 and the optimizer step of updates 3 and 4 with Nsight Systems on ranks 0, 16, 32 and 48, the same windows as the AMD ROCprof run.
+It requires four finite updates, the per-stream workspace, the stack-limit reset and all four reports; it does not check numerical equivalence.
+Update 4 runs entirely inside the capture, so update 3 is the better steady timing.
+Job `5532525` passed all checks: updates took 849.9, 477.6, 120.5 and 183.9 s (2175 tokens/s/GPU in update 3), and rank 3 peaked at 77.2 GiB reserved.
+On GH200 the last pipeline stage is the critical path: the LM head and loss cost about five decoder layers, so earlier stages wait in pipeline send/receive for 18–42% of an update.
+
 ## Outcomes and evidence
 
 Each invocation freezes its inputs and records its outcome under `<data-root>/runs/<experiment>/<run>/`.

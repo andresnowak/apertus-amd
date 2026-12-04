@@ -7,6 +7,7 @@ Start with the included small dense checks before creating larger experiments.
 
 You need [uv](https://docs.astral.sh/uv/getting-started/installation/).
 The supplied site configuration targets Beverin's MI300A nodes.
+`daint-gh200.toml` is a second complete site file for Daint's GH200 nodes; select it with `--site daint-gh200.toml`.
 Python 3.12 is managed by uv; PyTorch and ROCm come from the container.
 
 ```bash
@@ -34,6 +35,7 @@ It is a complete configuration file, not an overlay: `--site "$SITE"` selects it
 Without `--site`, commands read `config.toml` from the current directory.
 Edit `local.toml` for your Slurm account/partition, shared `data_root`, image store, and machine topology.
 The supplied topology is four GPUs/ranks per node, 192 logical CPUs, full allocatable memory, and one NUMA domain per rank.
+The GH200 site file uses four GPUs/ranks per node, 288 CPUs, full allocatable memory, and one Grace NUMA domain per rank.
 Ranks retain visibility of the allocated GPUs and select their device using their Slurm local rank.
 For training, the runner preserves and verifies the incoming calling-thread CPU mask across GPU initialization, then derives unset `OMP_NUM_THREADS` and `MAX_JOBS` defaults from that mask while retaining explicit overrides.
 Unexpected later mask changes fail before preparation or training children launch; this does not continuously enforce every library/helper thread's affinity.
@@ -134,6 +136,7 @@ It stores portable Triton kernel groups, compiled AITER modules, and source-matc
 Each rank restores these into a private cache in job-owned node-local scratch and compiles any missing specializations there.
 After execution and any requested checks pass, the runner collects supported artifacts and atomically publishes a new immutable cache generation.
 Mutable autotuning state and arbitrary build trees stay private.
+Inherited settings that name a single host path outside the container's mounts, such as cache paths from a shell profile, are dropped before training; each rank records their names as `dropped_host_paths` in `output/environment-<rank>.json`.
 Image-baked AITER modules, when exposed through the image's `AITER_JIT_DIR`, seed each private cache without replacing compatible restored modules.
 Checks and publication have separate bounded stage waits, and publication runs in a monitored subprocess rather than sharing the short rank-rendezvous deadline.
 
