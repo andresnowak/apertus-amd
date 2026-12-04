@@ -290,10 +290,34 @@ def choose_generation(root: Path, descriptor: dict, mode: str, *, generation: st
         return {"generation": None, "reason": str(error)}
 
 
-def record_environment(output: Path, rank: int, node: int, env: dict) -> None:
+def gpu_target(torch, gpu) -> str:
+    """Return the GPU code target: the ROCm gfx architecture or CUDA ``sm_<major><minor>``."""
+    return gpu.gcnArchName if torch.version.hip else f"sm_{gpu.major}{gpu.minor}"
+
+
+def inherited_environment(environ: dict, root: Path = Path("/")) -> tuple[dict, list[str]]:
+    """Drop inherited settings that name host paths absent from the container.
+
+    Batch jobs inherit the submitting shell, whose profile may point caches at host
+    filesystems the container does not mount (for example Ritom). A library creating such
+    a cache directory then writes into the container's overlay root instead, which can
+    block. Single absolute paths whose top-level directory is missing are removed so
+    libraries fall back to their defaults under the private XDG cache. HOME is kept.
+    """
+    kept, dropped = {}, []
+    for name, value in environ.items():
+        top = value[1:].split("/", 1)[0] if value.startswith("/") and ":" not in value else ""
+        if name != "HOME" and top and not (root / top).exists():
+            dropped.append(name)
+        else:
+            kept[name] = value
+    return kept, sorted(dropped)
+
+
+def record_environment(output: Path, rank: int, node: int, env: dict, dropped: list[str] = ()) -> None:
     """Retain effective transport settings after the image's startup hooks."""
     write_json(output / f"environment-{rank}.json", {
-        "rank": rank, "node": node, "hostname": socket.gethostname(),
+        "rank": rank, "node": node, "hostname": socket.gethostname(), "dropped_host_paths": list(dropped),
         "cpu_affinity": sorted(os.sched_getaffinity(0)),
         "environment": {k: v for k, v in env.items() if k.startswith(
             ("FI_", "NCCL_", "OFI_", "RCCL_", "OMPI_", "PMIX_", "HSA_", "HWLOC_", "ALPS_")) or k in {
@@ -570,13 +594,14 @@ def main() -> None:
     trace("python_settings_end")
     rank, world = int(os.environ["SLURM_PROCID"]), int(os.environ["SLURM_NTASKS"])
     local, node = int(os.environ["SLURM_LOCALID"]), int(os.environ["SLURM_NODEID"])
-    env = dict(os.environ, **settings["environment"])
+    inherited, dropped = inherited_environment(dict(os.environ))
+    env = dict(inherited, **settings["environment"])
     if settings["procedure"]["kind"] == "commands":
         verify_tooling(run, settings)
         index = int(sys.argv[1])
         output = output / str(index)
         output.mkdir(exist_ok=True)
-        record_environment(output, rank, node, env)
+        record_environment(output, rank, node, env, dropped)
         if world != settings["resources"]["nodes"] * settings["resources"]["gpus_per_node"]:
             raise ValueError("Slurm task count differs from planned layout")
         if settings["launch"]["job_id"] and os.environ["SLURM_JOB_ID"] != settings["launch"]["job_id"]:
@@ -609,7 +634,7 @@ def main() -> None:
         if settings["launch"]["job_id"] and owner["job_id"] != settings["launch"]["job_id"]:
             raise ValueError("allocation differs from selected job")
         trace("environment_write_begin")
-        record_environment(output, rank, node, env)
+        record_environment(output, rank, node, env, dropped)
         trace("environment_write_end")
         record_buddyinfo(output, rank, node, local_rank=local)
         try:
@@ -619,13 +644,14 @@ def main() -> None:
                 trace("device_count_begin")
                 visible_gpus = torch.cuda.device_count()
                 trace("device_count_end", visible_gpus=visible_gpus)
-                env = dict(os.environ, **settings["environment"], **rank_environment(os.environ, visible_gpus))
+                env = dict(inherited, **settings["environment"], **rank_environment(os.environ, visible_gpus))
                 trace("device_select_begin", local_rank=local)
                 torch.cuda.set_device(local)
                 trace("device_select_end")
                 trace("device_properties_begin")
                 gpu = torch.cuda.get_device_properties(local)
-                trace("device_properties_end", target=gpu.gcnArchName)
+                target = gpu_target(torch, gpu)
+                trace("device_properties_end", target=target)
         finally:
             # Keep startup/restoration failures even when no GPU rank record is possible.
             trace("affinity_first_write_begin")
@@ -641,7 +667,7 @@ def main() -> None:
         write_json(output / f"affinity-{rank}.json", affinity)
         trace("affinity_final_write_end")
         descriptor = {"format": cache.SCHEMA, "adapter": 3, "image": settings["image"]["sha256"],
-                      "source": settings["source_snapshot"]["sha256"], "gpu": gpu.gcnArchName,
+                      "source": settings["source_snapshot"]["sha256"], "gpu": target,
                       "environment": settings["environment"], "prepare": settings["prepare"]}
         if probe:
             descriptor["procedure"] = "probe"
@@ -654,9 +680,9 @@ def main() -> None:
         if len({item["key"] for item in identities}) != 1:
             raise ValueError("ranks disagree on cache compatibility")
         startup_validated = True
-        trace("startup_identity_validated", target=gpu.gcnArchName)
+        trace("startup_identity_validated", target=target)
         if startup_only:
-            status.update(status="passed", target=gpu.gcnArchName, affinity=affinity)
+            status.update(status="passed", target=target, affinity=affinity)
             result.update(status="passed", execution="startup only",
                           checks="all runtime GPU identities agree; no training",
                           cache={"publication": "not applicable (startup only)"})
@@ -704,9 +730,10 @@ def main() -> None:
         actual = "warm" if selected["generation"] else "cold"
         exchange(session, "ready", rank, world, {"generation": selected["generation"]}, timeout)
         write_json(output / f"rank-{rank}.json", {"rank": rank, "node": node, "local_task": local,
-                   "visible_gpu": local, "gpu": gpu.name, "target": gpu.gcnArchName,
+                   "visible_gpu": local, "gpu": gpu.name, "target": target,
                    "cpu_affinity": sorted(os.sched_getaffinity(0)), "affinity": affinity, "python": sys.version,
-                   "torch": torch.__version__, "hip": torch.version.hip, "cache": actual})
+                   "torch": torch.__version__, "hip": torch.version.hip,
+                   "cuda": getattr(torch.version, "cuda", None), "cache": actual})
         contributions = []
         capture_errors = []
         for phase in phases(settings, output):
