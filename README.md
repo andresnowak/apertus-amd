@@ -94,6 +94,8 @@ If you have reservation access, add `--reservation NAME` when submitting.
 To queue a run after another job, use `--dependency afterany:JOB_ID`, or `afterok:JOB_ID` to require its success.
 To keep a suspect node out of a new allocation, use `--exclude NODELIST` (for example `--exclude nid002418`); it is recorded in the run's `job.sh` and `resolved.json`.
 Resource overrides include `--nodes`, `--gpus-per-node`, `--cpus-per-task`, `--memory-gb`, `--time`, `--cpu-bind`, and `--distribution`.
+`--mem-bind local` (or `none`, `map_mem:...`) passes a Slurm memory binding to each task.
+On Beverin, `local` sets a preferred local NUMA node, not a strict bind: a rank still takes memory from other nodes when its own node is full.
 Each included experiment records its intended allocation in top-level `nodes`; precedence is `--nodes`, then experiment `nodes`, then site `[slurm].nodes`.
 Rank placement is block across nodes; the site supplies within-node placement, CPU binding, MPI, and network options.
 Keep native batch sizes and parallelism arguments consistent with the selected GPU count.

@@ -34,6 +34,8 @@ def step_command(value: dict, directory: Path, *, cpus=None, job_id=None) -> lis
                f"--nodes={resource['nodes']}", f"--ntasks={resource['nodes'] * resource['gpus_per_node']}",
                f"--ntasks-per-node={resource['gpus_per_node']}", "--gpus-per-task=1", "--gpu-bind=none",
                f"--cpus-per-task={cpus}", f"--cpu-bind={resource['cpu_bind']}",
+               # Memory binding is opt-in: without it the kernel default (local first, then any node) applies.
+               *([f"--mem-bind={resource['mem_bind']}"] if resource.get("mem_bind") else []),
                f"--mem={resource['memory_gb']}G", f"--time={resource['time']}",
                f"--environment={directory / 'container.toml'}",
                # ROCR carries the allocation's physical GPU set. Applying the

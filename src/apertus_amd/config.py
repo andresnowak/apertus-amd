@@ -198,7 +198,7 @@ def resolve(experiment: Path, *, site: Path = Path("config.toml"), **overrides) 
     resources = dict(settings["slurm"])
     if "nodes" in value:
         resources["nodes"] = value["nodes"]
-    for key in ("nodes", "gpus_per_node", "cpus_per_task", "memory_gb", "time", "cpu_bind", "distribution", "reservation", "dependency", "exclude", "nodelist"):
+    for key in ("nodes", "gpus_per_node", "cpus_per_task", "memory_gb", "time", "cpu_bind", "mem_bind", "distribution", "reservation", "dependency", "exclude", "nodelist"):
         if overrides.get(key) is not None:
             resources[key] = overrides[key]
     for key in ("nodes", "gpus_per_node", "cpus_per_node"):
@@ -209,6 +209,9 @@ def resolve(experiment: Path, *, site: Path = Path("config.toml"), **overrides) 
     if any(rank >= resources["nodes"] * resources["gpus_per_node"]
            for rank in procedure.get("memory_mapping_ranks", [])):
         raise ValueError("memory_mapping_ranks contains a rank outside the allocation")
+    if "mem_bind" in resources and not re.fullmatch(r"(?:verbose,)?(?:none|local|map_mem:[0-9]+(?:,[0-9]+)*)",
+                                                    str(resources["mem_bind"])):
+        raise ValueError("mem-bind must be none, local or map_mem:<NUMA nodes>, optionally after verbose,")
     if resources["distribution"].split(":", 1)[0] != "block":
         raise ValueError("node-level Slurm rank distribution must be block")
     if resources["memory_gb"] < 0 or not re.fullmatch(r"\d{2,3}:[0-5]\d:[0-5]\d", resources["time"]):
