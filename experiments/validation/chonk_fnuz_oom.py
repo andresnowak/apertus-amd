@@ -1,7 +1,7 @@
 """Stream full-layout schedule and device memory evidence before a possible kill."""
 
 from collections import Counter
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import wraps
 from hashlib import sha256 as sha256_bytes
 from heapq import heappush, heapreplace
@@ -9,6 +9,8 @@ import importlib
 import importlib.abc
 import importlib.metadata
 import importlib.util
+import ctypes
+import faulthandler
 from inspect import signature, unwrap
 import json
 import math
@@ -16,13 +18,14 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import socket
 import stat
 from statistics import mean, median
 import subprocess
 import sys
 from threading import Event as ThreadEvent, Lock, Thread
-from time import monotonic, monotonic_ns, time_ns
+from time import monotonic, monotonic_ns, process_time_ns, sleep, time, time_ns
 from weakref import ref
 
 from apertus_amd.artifacts import sha256, write_json
@@ -74,7 +77,245 @@ UPDATE2_EAGER_COLD = "chonk-native-fnuz-update2-eager-cold-i910bfcf936d3"
 EAGER_PERFORMANCE = "chonk-native-fnuz-eager-performance-i910bfcf936d3"
 EAGER_PERFORMANCE_FC1_OFF = "chonk-native-fnuz-eager-performance-fc1-off-i910bfcf936d3"
 EAGER_PERFORMANCE_PROFILES = (EAGER_PERFORMANCE, EAGER_PERFORMANCE_FC1_OFF)
+EAGER_ROCPROF = "chonk-pp-balance-rocprof-m0aa4b4f0546b-i910bfcf936d3"
+BATCHED_P2P_ROCPROF = "chonk-pp-balance-batched-p2p-rocprof-m0aa4b4f0546b-i910bfcf936d3"
+VPP4_FIT = "chonk-vpp4-batched-p2p-fit-m0aa4b4f0546b-i910bfcf936d3"
+VPP4_ROCPROF = "chonk-vpp4-batched-p2p-rocprof-m0aa4b4f0546b-i910bfcf936d3"
+# Same VPP4 workload with overlapped (unbatched) pipeline P2P and lazy NCCL initialization.
+VPP4_OVERLAP_FIT = "chonk-vpp4-overlap-p2p-lazy-nccl-fit-m0aa4b4f0546b-i910bfcf936d3"
+# Same as VPP4_OVERLAP_FIT, with one TE GEMM workspace per stream and a stall stack dump.
+VPP4_OVERLAP_WS = "chonk-vpp4-overlap-p2p-ws-per-stream-m0aa4b4f0546b-i910bfcf936d3"
+# Same workload; per-stream general and grouped TE workspaces plus stall capture.
+VPP4_OVERLAP_STALL = "chonk-vpp4-overlap-p2p-stall-capture-m0aa4b4f0546b-i910bfcf936d3"
+VPP4_OVERLAP_RELIEF = "chonk-vpp4-overlap-p2p-mem-relief-m0aa4b4f0546b-i910bfcf936d3"
+VPP4_OVERLAP_OWNERS = "chonk-vpp4-overlap-p2p-mem-owners-m0aa4b4f0546b-i910bfcf936d3"
+VPP4_OVERLAP_NCCL16 = "chonk-vpp4-overlap-p2p-nccl16ch-m0aa4b4f0546b-i910bfcf936d3"
+VPP2_OVERLAP_NCCL16 = "chonk-vpp2-overlap-p2p-nccl16ch-m0aa4b4f0546b-i910bfcf936d3"
+# Unprofiled 4-update fits on the VPP2 layout (PROFILE_LAYOUT) with VPP2 time bounds.
+# TE hipBLASLt tuning run: job 777546 workload plus online algorithm timing; only its CSVs are kept.
+VPP2_GEMM_TUNE = "chonk-vpp2-ovl-gemm-tune-m0aa4b4f0546b-i910bfcf936d3"
+# Primus sets a 12 MB HSA kernel-argument pool "to avoid launch stalls"; job 777546 workload plus that setting.
+VPP2_KERNARG = "chonk-vpp2-ovl-kernarg12m-m0aa4b4f0546b-i910bfcf936d3"
+# GEMM tuning in training: PyTorch TunableOp (torch GEMMs incl. the chunked LM head) and TE hipBLASLt tuning
+# over 1000 candidates (TE dense GEMMs); job 777546 workload otherwise. Both save their choices per rank.
+VPP2_TUNED = "chonk-vpp2-ovl-tuned-m0aa4b4f0546b-i910bfcf936d3"
+# Unprofiled VPP2_CALLS_ROCPROF workload (job 777817) launched with srun --mem-bind=local. Job 777822 showed that this
+# sets the preferred-local policy (numa_maps "prefer:N"), not a strict bind. Memory samples, allocator records, per-call
+# timing (with the FP8 dispatch token count) and GPU telemetry show placement, headroom and speed.
+VPP2_MEMBIND = "chonk-vpp2-bat16-membind-m0aa4b4f0546b-i910bfcf936d3"
+# VPP2_MEMBIND (job 777822) on fork commit 804dfd1 (0aa4b4f plus zero-padded FC2 dgrad/wgrad output, because TE's
+# blockwise FP8 GEMM is 3-4x slower at width 1920). The new archive keys a new compiler cache, so it starts cold.
+VPP2_FC2_PAD = "chonk-vpp2-fc2pad-m804dfd1abd3c-i910bfcf936d3"
+FC2_PAD_SOURCE = "804dfd1abd3c61ca0938b099d64f436d3c9bff8b"
+FC2_PAD_SNAPSHOT = (
+    "d3a578aff9a063e85f9ca46744b9a54bfc6ead72",
+    "1e6ab5db94228d41f85944413af47a10356477ba1105d9f88a289a9363ce7fcc",
+    "c3836a245cc2104860df1e2d0525a261aec8698b44fac53ed673b97a4dae38f3",
+)
+# Compiler cache published by job 777846 for the padded source, and its payload.
+FC2_PAD_GENERATION = "8e09f47d5d9d0063d43223f9059fbb288d732f76259e3614b813f6707fae05e1"
+FC2_PAD_PAYLOAD = "61d4c244047923488b17cc45f067598b3873f92162c5a0ea2f5d1db23c107027"
+# Job 777846 profiled like VPP2_CALLS_ROCPROF (every PP3 rank plus one per other stage, per-call ROCTx ranges),
+# starting from the warm padded-source cache.
+VPP2_FC2_PAD_ROCPROF = "chonk-vpp2-fc2pad-calls-rocprof-m804dfd1abd3c-i910bfcf936d3"
+FC2_PAD_PROFILES = (VPP2_FC2_PAD, VPP2_FC2_PAD_ROCPROF)
+MEM_BIND_PROFILES = (VPP2_MEMBIND, VPP2_FC2_PAD, VPP2_FC2_PAD_ROCPROF)
+VPP2_FITS = (VPP2_OVERLAP_NCCL16, VPP2_GEMM_TUNE, VPP2_KERNARG, VPP2_TUNED, VPP2_MEMBIND, VPP2_FC2_PAD)
+# Profiled match of BATCHED_P2P_ROCPROF (job 775429): only overlapped P2P, lazy NCCL and the RCCL cap differ.
+VPP2_OVERLAP_ROCPROF = "chonk-vpp2-ovl-nccl16-rocprof-m0aa4b4f0546b-i910bfcf936d3"
+# Profiled match of VPP2_OVERLAP_ROCPROF (job 777583) plus TUNED_ENV GEMM tuning.
+VPP2_TUNED_ROCPROF = "chonk-vpp2-ovl-tuned-rocprof-m0aa4b4f0546b-i910bfcf936d3"
+# Profiled match of BATCHED_P2P_ROCPROF (job 775429) that loads the GEMM choices tuned in job 777797; no tuning.
+VPP2_BATCHED_TUNED_ROCPROF = "chonk-vpp2-bat-tuned-rocprof-m0aa4b4f0546b-i910bfcf936d3"
+# Call-to-call variation on the job 777813 workload: ROCprof on one rank per stage plus every PP3 rank (the EP group
+# of the slowest stage) with one ROCTx range per call; every rank records per-call GPU and host times and received
+# expert tokens; local rank 0 samples GPU power, clocks and temperatures. RCCL is capped at 16 channels because four
+# profiled processes share each PP3 node's RAM.
+VPP2_CALLS_ROCPROF = "chonk-vpp2-pp3-calls-rocprof-m0aa4b4f0546b-i910bfcf936d3"
+LOADED_TUNING_PROFILES = (VPP2_BATCHED_TUNED_ROCPROF, VPP2_CALLS_ROCPROF, *MEM_BIND_PROFILES)
+CALL_TIMER_PROFILES = (VPP2_CALLS_ROCPROF, *MEM_BIND_PROFILES)
+ROCPROF_PROFILES = (EAGER_ROCPROF, BATCHED_P2P_ROCPROF, VPP4_ROCPROF, VPP2_OVERLAP_ROCPROF, VPP2_TUNED_ROCPROF,
+                    VPP2_BATCHED_TUNED_ROCPROF, VPP2_CALLS_ROCPROF, VPP2_FC2_PAD_ROCPROF)
+# ROCprof on every PP3 rank plus one per other stage, with per-call ranges over CALLS_PROFILE_CALLS calls.
+CALLS_ROCPROF_PROFILES = (VPP2_CALLS_ROCPROF, VPP2_FC2_PAD_ROCPROF)
+VPP4_FITS = (VPP4_FIT, VPP4_OVERLAP_FIT, VPP4_OVERLAP_WS, VPP4_OVERLAP_STALL, VPP4_OVERLAP_RELIEF,
+             VPP4_OVERLAP_OWNERS, VPP4_OVERLAP_NCCL16)
+VPP4_PROFILES = (*VPP4_FITS, VPP4_ROCPROF)
+WARM_LAYOUT_PROFILES = (*ROCPROF_PROFILES, *VPP4_FITS, *VPP2_FITS)
+OVERLAP_P2P_PROFILES = (VPP4_OVERLAP_FIT, VPP4_OVERLAP_WS, VPP4_OVERLAP_STALL, VPP4_OVERLAP_RELIEF,
+                        VPP4_OVERLAP_OWNERS, VPP4_OVERLAP_NCCL16, VPP2_OVERLAP_NCCL16, VPP2_OVERLAP_ROCPROF,
+                        VPP2_GEMM_TUNE, VPP2_KERNARG, VPP2_TUNED, VPP2_TUNED_ROCPROF)
+# Warm layout probes that run the eager-init source without requesting eager NCCL.
+LAZY_NCCL_PROFILES = OVERLAP_P2P_PROFILES
+STREAM_WORKSPACE_PROFILES = (VPP4_OVERLAP_WS, VPP4_OVERLAP_STALL, VPP4_OVERLAP_RELIEF, VPP4_OVERLAP_OWNERS,
+                             VPP4_OVERLAP_NCCL16, VPP2_OVERLAP_NCCL16, VPP2_GEMM_TUNE, VPP2_KERNARG, VPP2_TUNED)
+STALL_CAPTURE_PROFILES = (VPP4_OVERLAP_STALL, VPP4_OVERLAP_RELIEF, VPP4_OVERLAP_OWNERS, VPP4_OVERLAP_NCCL16,
+                          VPP2_OVERLAP_NCCL16, VPP2_GEMM_TUNE, VPP2_KERNARG, VPP2_TUNED, VPP2_MEMBIND,
+                          VPP2_FC2_PAD)
+# Job 777304 ran PP0/PP3 nodes out of RAM (GPU memory is GTT on MI300A) at update 2, with 25-29 GiB per
+# rank outside PyTorch. Lazy RCCL connection skips unused channel/protocol buffers. Set in-process before
+# the first communicator because the warm compiler-cache key includes the experiment environment.
+MEMORY_RELIEF_ENV = {"NCCL_RUNTIME_CONNECT": "1"}
+# Memory-owner diagnosis: RCCL logs every device and host allocation (ALLOC) on top of its defaults.
+# Set in-process before the first communicator, for the same warm-cache reason as above.
+MEMORY_OWNERS_ENV = {"NCCL_DEBUG_SUBSYS": "INIT,BOOTSTRAP,ENV,ALLOC"}
+# PyTorch allocation history and snapshots only on these ranks: PP0 typical, PP0 embedding owner,
+# PP1, PP3 LM-head owner. Snapshots are large, so not every rank writes them.
+MEMORY_SNAPSHOT_RANKS = (0, 4, 16, 60)
+# Job 777433: RCCL held 17.6 GiB per rank, mostly per-channel buffers for 48-64 channels on every
+# communicator (2 MiB-padded IPC buffers, 64-channel inter-node P2P pools). Cap ring and P2P channels;
+# keep the ALLOC log to verify the saving. Set in-process like the other RCCL settings above.
+NCCL16_ENV = {"NCCL_MAX_NCHANNELS": "16", "NCCL_MAX_P2P_NCHANNELS": "16",
+              "NCCL_DEBUG_SUBSYS": "INIT,BOOTSTRAP,ENV,ALLOC"}
+# ROCm TE times the top hipBLASLt heuristic candidates per new GEMM shape and keeps the fastest. Timed calls
+# write the real output buffer, so the tuning run's numbers are discarded; each rank saves its choices to
+# output/te-algos/rank-N.csv (TE_HIPBLASLT_ALGO_SAVE, set per rank below) for an offline merge.
+GEMM_TUNE_ENV = {**NCCL16_ENV, "TE_HIPBLASLT_TUNING_RUN_COUNT": "3", "TE_HIPBLASLT_TUNING_ALGO_COUNT": "64"}
+# ROCr reads HSA_KERNARG_POOL_SIZE at runtime initialization, so it must be set before HIP starts.
+KERNARG_ENV = {**NCCL16_ENV, "HSA_KERNARG_POOL_SIZE": "12582912"}
+# Isolated (jobs 777637, 777647): TunableOp 549 -> 207 ms per LM-head microbatch; TE with 1000 candidates
+# 1.44x on its dense GEMMs (the faster hipBLASLt kernels are beyond the top 64). The 10 ms per-solution cap
+# keeps a rank's tuning pause short while EP peers wait in UCCL barriers (device timeout ~100 s).
+TUNED_ENV = {**NCCL16_ENV, "PYTORCH_TUNABLEOP_ENABLED": "1", "PYTORCH_TUNABLEOP_TUNING": "1",
+             "PYTORCH_TUNABLEOP_MAX_TUNING_DURATION_MS": "10",
+             "TE_HIPBLASLT_TUNING_RUN_COUNT": "3", "TE_HIPBLASLT_TUNING_ALGO_COUNT": "1000"}
+# Job 777797 tuning results, merged over its 64 ranks per GEMM problem (most common choice; TunableOp ties go
+# to the lower median time). Each rank writes its own copy under output/tuned-gemm/ and loads it without
+# tuning, so problems missing from the files keep the library defaults.
+LOADED_TUNING_ENV = {"PYTORCH_TUNABLEOP_ENABLED": "1", "PYTORCH_TUNABLEOP_TUNING": "0"}
+TUNABLEOP_777797 = """\
+Validator,PT_VERSION,2.14.0
+Validator,HIP_VERSION,716
+Validator,HIPBLASLT_VERSION,100401-39d8d603
+Validator,GCN_ARCH_NAME,gfx942:sramecc+:xnack-
+Validator,ROCBLAS_VERSION,5.7.0.39d8d603
+GemmTunableOp_BFloat16_TN,tn_3584_3584_3584_ld_3584_3584_3584,Gemm_Rocblas_-621290964,0.17267
+GemmTunableOp_BFloat16_NN,nn_3584_3584_3584_ld_3584_3584_3584,Gemm_Rocblas_-621286236,0.191137
+GemmTunableOp_BFloat16_TN,tn_1792_1792_1920_ld_1920_1920_1792,Gemm_Rocblas_-621291185,0.0347479
+GemmTunableOp_BFloat16_NN,nn_1792_1792_1792_ld_1792_1792_1792,Gemm_Rocblas_-621286211,0.0395867
+GemmTunableOp_BFloat16_NN,nn_1920_1792_1792_ld_1920_1792_1920,Gemm_Rocblas_-621286129,0.0401479
+GemmTunableOp_BFloat16_NT,nt_1792_1792_1920_ld_1792_1792_1792,Gemm_Hipblaslt_89944,0.0409917
+GemmTunableOp_BFloat16_TN,tn_1920_1792_1792_ld_1792_1792_1920,Gemm_Rocblas_-621291446,0.0407545
+GemmTunableOp_BFloat16_TN,tn_256_256_3584_ld_3584_3584_256,Gemm_Rocblas_-621291110,0.0109996
+GemmTunableOp_BFloat16_NN,nn_256_256_256_ld_256_256_256,Gemm_Rocblas_-621286179,0.00629646
+GemmTunableOp_BFloat16_NN,nn_3584_256_256_ld_3584_256_3584,Gemm_Rocblas_-621286132,0.00845686
+GemmTunableOp_BFloat16_NT,nt_128_128_3584_ld_128_128_128,Gemm_Rocblas_-621292253,0.0118759
+GemmTunableOp_BFloat16_NN,nn_128_128_128_ld_128_128_128,Gemm_Rocblas_-621286201,0.00853565
+GemmTunableOp_BFloat16_TN,tn_3584_128_128_ld_128_128_3584,Gemm_Rocblas_-621291172,0.00653666
+GemmTunableOp_BFloat16_TN,tn_128_128_3584_ld_3584_3584_128,Gemm_Rocblas_-621290960,0.00947226
+GemmTunableOp_BFloat16_NN,nn_3584_128_128_ld_3584_128_3584,Gemm_Rocblas_-621286115,0.00813485
+GemmTunableOp_BFloat16_TN,tn_1792_1792_3584_ld_3584_3584_1792,Gemm_Rocblas_-621291185,0.0589759
+GemmTunableOp_BFloat16_NN,nn_3584_1792_1792_ld_3584_1792_3584,Gemm_Rocblas_-621286211,0.0606585
+GemmTunableOp_BFloat16_NT,nt_1920_1920_3584_ld_1920_1920_1920,Gemm_Hipblaslt_89944,0.0688484
+GemmTunableOp_BFloat16_NN,nn_1920_1920_1920_ld_1920_1920_1920,Gemm_Rocblas_-621286129,0.0441274
+GemmTunableOp_BFloat16_TN,tn_3584_1920_1920_ld_1920_1920_3584,Gemm_Rocblas_-621291296,0.0724816
+GemmTunableOp_BFloat16_TN,tn_1920_1920_3584_ld_3584_3584_1920,Gemm_Rocblas_-621291185,0.0601561
+GemmTunableOp_BFloat16_NN,nn_3584_1920_1920_ld_3584_1920_3584,Gemm_Hipblaslt_90145,0.0681371
+GemmTunableOp_BFloat16_TN,tn_28_28_3584_ld_3584_3584_28,Gemm_Rocblas_-621291054,0.0132445
+GemmTunableOp_BFloat16_NN,nn_28_28_28_ld_28_28_28,Gemm_Rocblas_-621286153,0.00698906
+GemmTunableOp_BFloat16_NN,nn_3584_28_28_ld_3584_28_3584,Gemm_Rocblas_-621286206,0.00648504
+GemmTunableOp_BFloat16_NT,nt_1792_1792_3584_ld_1792_1792_1792,Gemm_Hipblaslt_89944,0.0676737
+GemmTunableOp_BFloat16_TN,tn_3584_1792_1792_ld_1792_1792_3584,Gemm_Rocblas_-621291336,0.0601585
+GemmTunableOp_BFloat16_TN,tn_3584_3584_8960_ld_8960_8960_3584,Gemm_Rocblas_-621290979,0.375163
+GemmTunableOp_BFloat16_NN,nn_8960_3584_3584_ld_8960_3584_8960,Gemm_Hipblaslt_90146,0.445685
+GemmTunableOp_BFloat16_TN,tn_896_896_3584_ld_3584_3584_896,Gemm_Rocblas_-621291174,0.0272118
+GemmTunableOp_BFloat16_NN,nn_896_896_896_ld_896_896_896,Gemm_Rocblas_-621286131,0.0132588
+GemmTunableOp_BFloat16_NN,nn_3584_896_896_ld_3584_896_3584,Gemm_Rocblas_-621286101,0.0228826
+GemmTunableOp_BFloat16_NT,nt_3584_3584_8960_ld_3584_3584_3584,Gemm_Hipblaslt_89996,0.46035
+GemmTunableOp_BFloat16_TN,tn_8960_3584_3584_ld_3584_3584_8960,Gemm_Hipblaslt_83459,0.440434
+GemmTunableOp_BFloat16_TN,tn_200064_512_3584_ld_3584_3584_200064,Gemm_Rocblas_-621291560,1.73064
+GemmTunableOp_BFloat16_NN,nn_3584_512_200064_ld_3584_200064_3584,Gemm_Hipblaslt_76348,1.64578
+GemmTunableOp_BFloat16_NT,nt_3584_8192_512_ld_3584_200064_3584,Gemm_Rocblas_-621292195,0.0696632
+GemmTunableOp_BFloat16_NT,nt_3584_3456_512_ld_3584_200064_3584,Gemm_Rocblas_-621292195,0.034271
+"""
+TE_ALGOS_777797 = """\
+dev_cap,m,n,k,trans_a,trans_b,type_a,type_b,type_d,bias_type,aux_type,lda,ldb,ldd,scale_mode,epi,comp,scale_type,fp4_alpha,ws_min,ws_max,algo_id,aidx
+904,11036,8192,3584,T,N,bfloat16,bfloat16,bfloat16,-,-,3584,3584,11036,0,-,f32,float32,0,0,33554432,90456,43
+904,3584,8192,128,T,N,bfloat16,bfloat16,bfloat16,-,-,128,128,3584,0,-,f32,float32,0,0,33554432,90500,144
+904,3584,8192,128,T,N,bfloat16,bfloat16,bfloat16,-,-,128,128,3584,0,bias,f32,float32,0,0,33554432,82555,235
+904,3584,8192,3584,T,N,bfloat16,bfloat16,bfloat16,-,-,3584,3584,3584,0,-,f32,float32,0,0,33554432,83066,916
+904,17920,8192,3584,T,N,bfloat16,bfloat16,bfloat16,-,-,3584,3584,17920,0,-,f32,float32,0,0,33554432,90438,86
+904,3584,8192,8960,T,N,bfloat16,bfloat16,bfloat16,-,-,8960,8960,3584,0,-,f32,float32,0,0,33554432,82527,375
+904,8960,8192,3584,T,N,bfloat16,bfloat16,bfloat16,-,-,3584,3584,8960,0,-,f32,float32,0,0,33554432,90438,86
+904,3840,8192,3584,T,N,bfloat16,bfloat16,bfloat16,-,-,3584,3584,3840,0,-,f32,float32,0,0,33554432,90440,88
+904,3584,8192,1920,T,N,bfloat16,bfloat16,bfloat16,-,-,1920,1920,3584,0,-,f32,float32,0,0,33554432,90466,112
+904,256,8192,3584,T,N,bfloat16,bfloat16,float32,-,-,3584,3584,256,0,-,f32,float32,0,0,33554432,103723,323
+904,1792,8192,3584,T,N,bfloat16,bfloat16,bfloat16,-,-,3584,3584,1792,0,-,f32,float32,0,0,33554432,83071,921
+904,3584,8192,1792,T,N,bfloat16,bfloat16,bfloat16,-,-,1792,1792,3584,0,-,f32,float32,0,0,33554432,83066,916
+904,1792,8192,3584,N,N,bfloat16,bfloat16,bfloat16,-,-,1792,3584,1792,0,-,f32,float32,0,0,33554432,76448,850
+904,1792,3584,8192,N,T,bfloat16,bfloat16,bfloat16,-,-,1792,3584,1792,0,-,f32,float32,0,0,33554432,72603,413
+904,3584,8192,1792,N,N,bfloat16,bfloat16,bfloat16,-,-,3584,1792,3584,0,-,f32,float32,0,0,33554432,90174,71
+904,3584,8192,256,N,N,float32,float32,float32,-,-,3584,256,3584,0,-,f32,float32,0,0,33554432,302182,11
+904,3584,256,8192,N,T,float32,float32,float32,-,-,3584,256,3584,0,-,f32,float32,0,0,33554432,286247,961
+904,1920,8192,3584,N,N,bfloat16,bfloat16,bfloat16,-,-,1920,3584,1920,0,-,f32,float32,0,0,33554432,76579,981
+904,3584,8192,3840,N,N,bfloat16,bfloat16,bfloat16,-,-,3584,3840,3584,0,-,f32,float32,0,0,33554432,75713,115
+904,3584,8192,3584,N,N,bfloat16,bfloat16,bfloat16,-,-,3584,3584,3584,0,-,f32,float32,0,0,33554432,75713,114
+904,3584,8192,8960,N,N,bfloat16,bfloat16,bfloat16,-,-,3584,8960,3584,0,-,f32,float32,0,0,33554432,76634,863
+904,1920,3584,8192,N,T,bfloat16,bfloat16,bfloat16,-,-,1920,3584,1920,0,-,f32,float32,0,0,33554432,72603,456
+904,3584,3840,8192,N,T,bfloat16,bfloat16,bfloat16,-,-,3584,3840,3584,0,-,f32,float32,0,0,33554432,72564,573
+904,3584,1792,8192,N,T,bfloat16,bfloat16,bfloat16,-,-,3584,1792,3584,0,-,f32,float32,0,0,33554432,72904,711
+904,3584,8960,8192,N,T,bfloat16,bfloat16,bfloat16,-,-,3584,8960,3584,0,-,f32,float32,0,0,33554432,72454,463
+904,3584,3584,8192,N,T,bfloat16,bfloat16,bfloat16,-,-,3584,3584,3584,0,-,f32,float32,0,0,33554432,89996,253
+904,128,8192,3584,N,N,bfloat16,bfloat16,bfloat16,-,-,128,3584,128,0,-,f32,float32,0,0,33554432,75918,294
+904,3584,8192,11036,N,N,bfloat16,bfloat16,bfloat16,-,-,3584,11036,3584,0,-,f32,float32,0,0,33554432,75713,107
+904,3584,11036,8192,N,T,bfloat16,bfloat16,bfloat16,-,-,3584,11036,3584,0,-,f32,float32,0,0,33554432,73228,982
+904,128,3584,8192,N,T,bfloat16,bfloat16,bfloat16,-,-,128,3584,128,0,-,f32,float32,0,3670016,33554432,72868,437
+904,128,3584,8192,N,T,bfloat16,bfloat16,bfloat16,-,-,128,3584,128,0,bgradb,f32,float32,0,14794752,33554432,59580,703
+904,8960,8192,3584,N,N,bfloat16,bfloat16,bfloat16,-,-,8960,3584,8960,0,-,f32,float32,0,0,33554432,76538,940
+904,3584,8192,17920,N,N,bfloat16,bfloat16,bfloat16,-,-,3584,17920,3584,0,-,f32,float32,0,0,33554432,90174,71
+904,8960,3584,8192,N,T,bfloat16,bfloat16,bfloat16,-,-,8960,3584,8960,0,-,f32,float32,0,0,33554432,72616,627
+904,3584,17920,8192,N,T,bfloat16,bfloat16,bfloat16,-,-,3584,17920,3584,0,-,f32,float32,0,0,33554432,72566,575
+"""
+MEMORY_HISTORY_ENTRIES = 200_000
+UPDATE_STALL_DUMP_SECS = 900
+STALL_CAPTURE_SECS = 90
+MEMORY_SAMPLE_SECS = 2
+# Flight recorder and watchdog-dump settings, set in-process before NCCL process groups exist.
+# They stay out of experiment.toml because the compiler-cache key includes that environment.
+STALL_CAPTURE_ENV = {
+    "TORCH_FR_BUFFER_SIZE": "20000",
+    "TORCH_NCCL_TRACE_BUFFER_SIZE": "20000",
+    "TORCH_NCCL_ENABLE_TIMING": "1",
+    "TORCH_NCCL_DUMP_ON_TIMEOUT": "1",
+    "TORCH_NCCL_DEBUG_INFO_TEMP_FILE": "/apertus/output/stall/nccl-watchdog-rank-",
+}
+VPP4_LAYOUT = "Ett|tt|tt|tt|ttt|tt|ttt|ttt|tt|ttt|ttt|ttt|ttt|ttt|ttt|tttL"
+VPP4_TIME = "02:00:00"
+VPP4_TIMEOUT = 6_600
+BATCHED_P2P_FLAG = "--no-overlap-p2p-communication"
 EAGER_TRAINING_PROFILES = (UPDATE2_EAGER, UPDATE2_EAGER_SEED, UPDATE2_EAGER_COLD, *EAGER_PERFORMANCE_PROFILES)
+PROFILE_LAYOUT = "Etttt|tttt|ttttt|ttttt|tttttt|tttttt|tttttt|ttttttL"
+PROFILE_RANKS = (0, 16, 32, 48)
+PROFILE_UPDATES = (3, 4)
+PROFILE_START_CALL = 33
+PROFILE_CALLS = 8
+CALLS_PROFILE_RANKS = (0, 16, 32, *range(48, 64))
+CALLS_PROFILE_CALLS = 16
+TELEMETRY_SECS = 0.25
+# Per-card sysfs values sampled for VPP2_CALLS_ROCPROF; files a card lacks are skipped.
+TELEMETRY_FILES = ("gpu_busy_percent", "power1_average", "power1_input", "freq1_input", "freq2_input",
+                   "temp1_input", "temp2_input", "temp3_input")
+
+
+def profile_ranks(name):
+    """Return the ranks that run under ROCprof for a profiled experiment."""
+    return CALLS_PROFILE_RANKS if name in CALLS_ROCPROF_PROFILES else PROFILE_RANKS
+PROFILE_STEPS = 4
+PROFILE_TIMEOUT = 5_400
+PROFILE_TIME = "01:45:00"
+PROFILE_CHILD = "APERTUS_CHONK_ROCPROF_CHILD"
+PROFILE_ROUTER = [
+    "--moe-router-load-balancing-type", "none",
+    "--moe-aux-loss-coeff", "0",
+    "--moe-router-force-load-balancing",
+]
+TIMING_ROUTER = [
+    "--moe-router-load-balancing-type", "quantile_balancing",
+    "--moe-aux-loss-coeff", "0.001",
+    "--moe-router-quantile-balancing-method", "histogram",
+    "--moe-router-quantile-balancing-ema", "0",
+    "--moe-router-quantile-balancing-num-bins", "1000",
+]
 EAGER_PERFORMANCE_STEPS = 60
 EAGER_PERFORMANCE_TIMEOUT = 41_400
 EAGER_PERFORMANCE_TIME = "12:00:00"
@@ -668,6 +909,17 @@ def verify_ck_handoffs(handoffs):
             raise ValueError(f"invalid CK handoff for node {node}")
 
 
+def timing_child_timeout(name):
+    """Return the pinned child-process budget for a timing probe."""
+    if name in VPP4_PROFILES:
+        return VPP4_TIMEOUT
+    if name in (*ROCPROF_PROFILES, *VPP2_FITS):
+        return PROFILE_TIMEOUT
+    if name in EAGER_PERFORMANCE_PROFILES:
+        return EAGER_PERFORMANCE_TIMEOUT
+    return 2700
+
+
 def verify_ck_prewarm_inputs(settings, rank, env):
     """Check the frozen CK profile and the rank-private scratch path."""
     local = int(env["LOCAL_RANK"])
@@ -677,11 +929,13 @@ def verify_ck_prewarm_inputs(settings, rank, env):
         if not post_combine_profile(settings):
             raise ValueError("unexpected full-layout CK prewarm inputs")
         scratch = SAVE_GLOO_SCRATCH
-    if (settings["image"]["sha256"] != CK_IMAGE or not settings.get("registry_image_path")
+    name = settings.get("experiment")
+    # Warm layout probes use the pinned image directly from the immutable registry.
+    if (settings["image"]["sha256"] != CK_IMAGE
+            or (name not in WARM_LAYOUT_PROFILES and not settings.get("registry_image_path"))
             or settings["scratch_root"] != scratch
-             or (settings["cache"]["mode"] != "cold" and not timing_screen_profile(settings))
-             or settings["procedure"]["timeout"] != (
-                 EAGER_PERFORMANCE_TIMEOUT if settings.get("experiment") in EAGER_PERFORMANCE_PROFILES else 2700)
+            or (settings["cache"]["mode"] != "cold" and not timing_screen_profile(settings))
+            or settings["procedure"]["timeout"] != timing_child_timeout(name)
              or settings["cache"]["timeout"] != 300
             or settings["resources"]["nodes"] != WORLD // 4 or settings["resources"]["gpus_per_node"] != 4
             or rank % 4 != local or rank // 4 != int(env["SLURM_NODEID"])
@@ -4206,7 +4460,7 @@ def timing_screen_profile(frozen):
     """Pin the accepted one-update workload except for timing-only settings and length."""
     name = frozen.get("experiment")
     if name not in (TIMING_SCREEN, TIMING_CACHE_SEED, TIMING_CACHE_WARM, *EAGER_PERFORMANCE_PROFILES,
-                    *UPDATE2_DIAGNOSTICS):
+                    *UPDATE2_DIAGNOSTICS, *WARM_LAYOUT_PROFILES):
         return False
 
     def digest(value):
@@ -4214,16 +4468,25 @@ def timing_screen_profile(frozen):
 
     args = frozen["args"].copy()
     diagnostic = name in UPDATE2_DIAGNOSTICS
-    eager = name in EAGER_TRAINING_PROFILES
+    profiled = name in ROCPROF_PROFILES
+    vpp4 = name in VPP4_PROFILES
+    layout_probe = name in WARM_LAYOUT_PROFILES
+    eager = layout_probe or name in EAGER_TRAINING_PROFILES
+    eager_flag = eager and name not in LAZY_NCCL_PROFILES
     performance = name in EAGER_PERFORMANCE_PROFILES
     seed = name in (TIMING_CACHE_SEED, UPDATE2_EAGER_SEED)
-    steps = EAGER_PERFORMANCE_STEPS if performance else 1 if seed else 2 if diagnostic else TIMING_SCREEN_STEPS
-    warm = performance or name == TIMING_CACHE_WARM or (diagnostic and not seed and name != UPDATE2_EAGER_COLD)
+    steps = (PROFILE_STEPS if profiled else EAGER_PERFORMANCE_STEPS if performance
+             else 1 if seed else 4 if name in (*VPP4_FITS, *VPP2_FITS) else 2 if diagnostic else TIMING_SCREEN_STEPS)
+    padded_source = name in FC2_PAD_PROFILES
+    cold_layout = name == VPP2_FC2_PAD  # first run of the padded source: no cache for its archive yet
+    warm = ((layout_probe and not cold_layout) or performance or name == TIMING_CACHE_WARM
+            or (diagnostic and not seed and name != UPDATE2_EAGER_COLD))
     mode = "warm" if warm else "cold"
     kind = "probe" if name in (TIMING_SCREEN, UPDATE2_EAGER_COLD) else "cache_probe"
     generation = frozen["cache"].get("generation")
-    source_commit = UPDATE2_EAGER_SOURCE if eager else POST_COMBINE_SOURCE
-    snapshot = UPDATE2_EAGER_SNAPSHOT if eager else (POST_COMBINE_TREE, POST_COMBINE_ARCHIVE, POST_COMBINE_MANIFEST)
+    source_commit = FC2_PAD_SOURCE if padded_source else UPDATE2_EAGER_SOURCE if eager else POST_COMBINE_SOURCE
+    snapshot = (FC2_PAD_SNAPSHOT if padded_source else UPDATE2_EAGER_SNAPSHOT if eager
+                else (POST_COMBINE_TREE, POST_COMBINE_ARCHIVE, POST_COMBINE_MANIFEST))
     resources = {TIMING_SCREEN_RESOURCES}
     if name == TIMING_CACHE_WARM:
         resources.add(TIMING_WARM_REPEAT_RESOURCES)
@@ -4234,9 +4497,30 @@ def timing_screen_profile(frozen):
         launch_resources = launch_resources | {"time": "01:00:00"}
     if diagnostic or performance:
         resources = {UPDATE2_MATCHED_RESOURCES}
-    if eager:
-        if args.count(UPDATE2_EAGER_FLAG) != 1:
-            raise ValueError("expected exactly one eager NCCL flag")
+    if layout_probe:
+        if launch_resources.get("nodelist") or any(launch_resources.get(key) != expected for key, expected in {
+            "nodes": 16, "gpus_per_node": 4, "cpus_per_node": 192,
+            "time": VPP4_TIME if vpp4 else PROFILE_TIME,
+            "account": "csstaff", "partition": "mi300", "memory_gb": 0,
+            "cpu_bind": "map_ldom:0,1,2,3", "distribution": "block:block",
+            "mpi": "pmix", "network": "disable_rdzv_get", "uenv_passthrough": "ignore",
+        }.items()):
+            raise ValueError("unexpected profiler allocation")
+        if launch_resources.get("mem_bind") != ("local" if name in MEM_BIND_PROFILES else None):
+            raise ValueError("srun --mem-bind=local is required for, and only for, the mem-bind profiles")
+        start = args.index(PROFILE_ROUTER[0])
+        end = start + len(PROFILE_ROUTER)
+        if args[start:end] != PROFILE_ROUTER:
+            raise ValueError("expected random routing without a balancing strategy")
+        args[start:end] = TIMING_ROUTER
+        batched_p2p = (vpp4 and name not in OVERLAP_P2P_PROFILES) or name in (BATCHED_P2P_ROCPROF, *LOADED_TUNING_PROFILES)
+        if args.count(BATCHED_P2P_FLAG) != int(batched_p2p):
+            raise ValueError("unexpected profiler P2P batching policy")
+        if batched_p2p:
+            args.remove(BATCHED_P2P_FLAG)
+    if args.count(UPDATE2_EAGER_FLAG) != int(eager_flag):
+        raise ValueError("unexpected eager NCCL flag count")
+    if eager_flag:
         args.remove(UPDATE2_EAGER_FLAG)
     if name == EAGER_PERFORMANCE_FC1_OFF:
         if replay_requested(args) or args.count(POST_COMBINE_FLAG) != 1:
@@ -4246,20 +4530,20 @@ def timing_screen_profile(frozen):
     if args.count("--train-iters") != 1 or option(args, "--train-iters") != str(steps):
         raise ValueError("unexpected timing screen update count")
     args[args.index("--train-iters") + 1] = "1"
-    layout = UPDATE2_PP0_RELIEF_LAYOUT if performance else UPDATE2_LAYOUT_OVERRIDES.get(name)
+    layout = (VPP4_LAYOUT if vpp4 else PROFILE_LAYOUT if profiled or name in VPP2_FITS else UPDATE2_PP0_RELIEF_LAYOUT
+              if performance else UPDATE2_LAYOUT_OVERRIDES.get(name))
     if layout is not None:
         flag = "--pipeline-model-parallel-layout"
         if args.count(flag) != 1 or option(args, flag) != layout:
             raise ValueError(f"unexpected update-2 pipeline layout for {name}")
         args[args.index(flag) + 1] = FULL_LAYOUT
     p = frozen["procedure"]
-    expected = dict(kind=kind, timeout=EAGER_PERFORMANCE_TIMEOUT if performance else 2700,
-                    gpu_identity_timeout=600, startup_trace=True,
+    expected = dict(kind=kind, timeout=timing_child_timeout(name), gpu_identity_timeout=600, startup_trace=True,
                     validation="../validation/chonk_fnuz_oom.py", auxiliary_source=KDA_RELEASE)
     if diagnostic:
         expected.update(memory_telemetry=True, scratch_telemetry=True)
     if (digest(args) != POST_COMBINE_ARGS or digest(frozen["environment"]) != TIMING_SCREEN_ENV
-            or digest(launch_resources) not in resources
+            or (not layout_probe and digest(launch_resources) not in resources)
             or frozen["source"]["commit"] != source_commit
             or frozen["entrypoint"] != "pretrain_gpt.py"
             or frozen["prepare"] != [["make", "-C", "megatron/core/datasets"]]
@@ -4267,7 +4551,8 @@ def timing_screen_profile(frozen):
             or frozen["cache"]["mode"] != mode or frozen["scratch_root"] != "/dev/shm/apertus-amd"
             or (mode == "warm" and not re.fullmatch(r"[0-9a-f]{64}", generation or ""))
             or (diagnostic and not eager and generation != UPDATE2_TRACE_GENERATION)
-            or ((performance or name == UPDATE2_EAGER) and generation != UPDATE2_EAGER_GENERATION)
+            or (((layout_probe and not cold_layout) or performance or name == UPDATE2_EAGER)
+                and generation != (FC2_PAD_GENERATION if padded_source else UPDATE2_EAGER_GENERATION))
             or (mode == "cold" and "generation" in frozen["cache"])
             or {k: v for k, v in p.items() if k != "launch_blocked"} != expected
             or phases(frozen, Path("/apertus/output")) != [
@@ -4278,7 +4563,425 @@ def timing_screen_profile(frozen):
     return True
 
 
-def timing_update_counter(training, get_args, get_rerun, steps=TIMING_SCREEN_STEPS, trace=None):
+def install_stream_workspaces(grouped=False):
+    """Give TE GEMMs one workspace per (device, current stream) instead of one per device.
+
+    TE caches a single hipBLASLt workspace per device for general_gemm, and one shared list
+    for general_grouped_gemm, so GEMMs on the MoE comm stream (latent FC2) and the compute
+    stream can write the same buffer concurrently. With grouped=True the grouped list is
+    also split per caller stream. TE looks the function up in its module at call time, so
+    this must run before the first TE GEMM. Returns a callable reporting per-kind counts.
+    """
+    import torch
+    from transformer_engine.pytorch.cpp_extensions import gemm
+
+    original, cache = gemm.get_cublas_workspace, {}
+
+    def per_stream(device, ub, grouped_gemm):
+        if ub or (grouped_gemm and not grouped):
+            return original(device, ub, grouped_gemm)
+        key = (device, torch.cuda.current_stream(device).cuda_stream, grouped_gemm)
+        if key not in cache:
+            # Allocated while its stream is current, so the caching allocator ties it to that stream.
+            size = gemm.get_cublas_workspace_size_bytes()
+            make = lambda: torch.empty(size, dtype=torch.uint8, device=device)  # noqa: E731
+            cache[key] = [make() for _ in range(gemm.tex.get_num_cublas_streams())] if grouped_gemm else make()
+        return cache[key]
+
+    gemm.get_cublas_workspace = per_stream
+    return lambda: dict(general=sum(not k[2] for k in cache), grouped=sum(k[2] for k in cache))
+
+
+STALL_HELPER = r"""
+import json, os, signal, subprocess, sys, time
+parent, beat, out, limit = int(sys.argv[1]), sys.argv[2], sys.argv[3], float(sys.argv[4])
+memory, node, period = (sys.argv[5], sys.argv[6] == "1", float(sys.argv[7])) if len(sys.argv) > 7 else (None, False, 5.0)
+STATUS = ("VmRSS", "RssAnon", "RssFile", "RssShmem", "VmPin", "VmLck", "VmSwap", "VmHWM", "VmPTE", "Threads")
+VMSTAT = ("pgmajfault", "pswpout", "oom_kill", "compact_stall", "allocstall_normal", "pgscan_direct",
+          "pgsteal_direct", "nr_unevictable", "nr_mlock", "nr_shmem", "nr_kernel_misc_reclaimable")
+
+def pairs(path, keys=None):
+    # /proc/meminfo, /proc/<pid>/status and cgroup memory.stat are "key value [kB]" lines.
+    found = {}
+    with open(path) as f:
+        for line in f:
+            key, _, rest = line.partition(":") if ":" in line else line.partition(" ")
+            if keys is None or key in keys:
+                try:
+                    found[key] = int(rest.split()[0])
+                except (IndexError, ValueError):
+                    pass
+    return found
+
+def tried(sample, name, read):
+    try:
+        sample[name] = read()
+    except Exception as error:  # Sampling must never stop the stall capture.
+        sample[name] = f"error: {type(error).__name__}"
+
+def used_kib(path):
+    st = os.statvfs(path)
+    return (st.f_blocks - st.f_bfree) * st.f_frsize // 1024
+
+def kfd():
+    root = f"/sys/class/kfd/kfd/proc/{parent}"
+    vram = {}
+    for name in os.listdir(root):
+        if name.startswith("vram_"):
+            with open(f"{root}/{name}") as f:
+                vram[name] = int(f.read())
+    return dict(vram=vram, queues=len(os.listdir(f"{root}/queues")))
+
+NUMA = ("MemTotal", "MemFree", "MemUsed", "FilePages", "AnonPages", "Shmem", "Slab", "PageTables",
+        "KernelStack", "Unevictable", "Mlocked", "AnonHugePages", "Active", "Inactive")
+
+def numa():
+    # Lines look like "Node 0 MemFree:  123 kB"; GPU (GTT) pages count as used without a category.
+    found = {}
+    root = "/sys/devices/system/node"
+    for name in sorted(os.listdir(root)):
+        if name.startswith("node") and name[4:].isdigit():
+            values = {}
+            with open(f"{root}/{name}/meminfo") as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 4 and parts[2].rstrip(":") in NUMA:
+                        values[parts[2].rstrip(":")] = int(parts[3])
+            found[name] = values
+    return found
+
+def amdgpu():
+    found = {}
+    for card in sorted(os.listdir("/sys/class/drm")):
+        for name in ("mem_info_vram_used", "mem_info_gtt_used"):
+            try:
+                with open(f"/sys/class/drm/{card}/device/{name}") as f:
+                    found[f"{card}.{name}"] = int(f.read())
+            except OSError:
+                pass
+    return found
+
+def cgroup():
+    with open("/proc/self/cgroup") as f:
+        path = f.read().strip().split("::", 1)[-1]
+    found = {}
+    while True:  # The innermost level may hide memory files; use the first that has them.
+        root = "/sys/fs/cgroup" + path.rstrip("/")
+        if os.path.exists(f"{root}/memory.stat"):
+            found = pairs(f"{root}/memory.stat")
+            with open(f"{root}/memory.current") as f:
+                found["current"] = int(f.read())
+            found["path"] = path
+            return found
+        if path in ("", "/"):
+            return found
+        path = os.path.dirname(path.rstrip("/"))
+
+def sample(armed, age):
+    record = dict(unix=round(time.time(), 1), armed=armed, beat_age_s=round(age, 1))
+    tried(record, "status_kib", lambda: pairs(f"/proc/{parent}/status", STATUS))
+    tried(record, "kfd", kfd)
+    if node:
+        tried(record, "meminfo_kib", lambda: pairs("/proc/meminfo"))
+        tried(record, "vmstat", lambda: pairs("/proc/vmstat", VMSTAT))
+        tried(record, "cgroup", cgroup)
+        tried(record, "amdgpu", amdgpu)
+        tried(record, "numa_kib", numa)
+        tried(record, "shm_used_kib", lambda: used_kib("/dev/shm"))
+        tried(record, "tmp_used_kib", lambda: used_kib("/tmp"))
+    return record
+
+log = open(memory, "a", buffering=1) if memory else None
+fired, gdb, gdb_deadline = False, None, 0.0
+while True:
+    try:
+        os.kill(parent, 0)
+    except OSError:
+        break
+    try:
+        armed, age = os.path.getsize(beat) > 0, time.time() - os.path.getmtime(beat)
+    except OSError:
+        armed, age = False, 0.0
+    if log:
+        log.write(json.dumps(sample(armed, age), separators=(",", ":")) + "\n")
+    if armed and age > limit and not fired:
+        fired = True
+        with open(out, "a") as f:
+            f.write(f"stall: no pipeline call for {age:.0f} s at unix {time.time():.0f}\n")
+            f.flush()
+            try:
+                os.kill(parent, signal.SIGUSR1)
+                # Not waited on: memory samples continue while gdb attaches to a slow process.
+                gdb = subprocess.Popen(["gdb", "-p", str(parent), "-batch", "-nx", "-ex", "set pagination off",
+                                        "-ex", "set debuginfod enabled off", "-ex", "info threads",
+                                        "-ex", "thread apply all bt 40"], stdout=f, stderr=subprocess.STDOUT)
+                gdb_deadline = time.monotonic() + 300
+            except Exception as error:
+                f.write(f"capture failed: {error!r}\n")
+    if gdb is not None and gdb.poll() is None and time.monotonic() > gdb_deadline:
+        gdb.kill()
+    if gdb is not None and gdb.poll() is not None:
+        gdb = None
+    if not armed:
+        fired = False
+    time.sleep(period)
+if gdb is not None:
+    gdb.kill()
+"""
+
+
+def start_memory_history(directory, rank):
+    """Record PyTorch allocations with Python stacks from now on; record failure instead of raising."""
+    try:
+        import torch
+
+        torch.cuda.memory._record_memory_history(enabled="all", context="alloc", stacks="python",
+                                                 max_entries=MEMORY_HISTORY_ENTRIES,
+                                                 device=torch.cuda.current_device())
+        note = "recording"
+    except Exception as error:
+        note = f"failed: {error!r}"
+    _append_jsonl(directory / f"memory-history-rank-{rank}.jsonl", dict(event="start", unix_ns=time_ns(), note=note))
+
+
+def dump_memory_snapshot(directory, rank, tag):
+    """Write a PyTorch allocator snapshot (segments per stream, blocks with stacks) for pytorch.org/memory_viz."""
+    path = directory / f"memory-snapshot-{tag}-rank-{rank}.pickle"
+    try:
+        import torch
+
+        torch.cuda.memory._dump_snapshot(str(path))
+        note = "dumped"
+    except Exception as error:
+        note = f"failed: {error!r}"
+    _append_jsonl(directory / f"memory-history-rank-{rank}.jsonl",
+                  dict(event="snapshot", tag=tag, unix_ns=time_ns(), path=path.name, note=note))
+
+
+def smaps_summary(text, top=40):
+    """Group /proc/<pid>/smaps by mapping name; return kiB totals for the largest groups by Rss."""
+    groups, name = {}, None
+    for line in text.splitlines():
+        head = line.split(maxsplit=5)
+        if len(head) >= 5 and "-" in head[0] and ":" not in head[0]:
+            path = head[5].strip() if len(head) > 5 else "[anon]"
+            if path.startswith("/memfd:"):
+                path = path.replace(" (deleted)", "")
+            elif "/dev/shm/" in path:
+                path = "/dev/shm/" + path.split("/dev/shm/", 1)[1].split("/", 1)[0] + "/..."
+            name = path
+            groups.setdefault(name, dict(mappings=0))["mappings"] += 1
+        elif name and line.endswith(" kB"):
+            key, value = line.split(":", 1)
+            if key in ("Rss", "Pss", "Shared_Clean", "Shared_Dirty", "Private_Clean", "Private_Dirty",
+                       "Anonymous", "AnonHugePages", "Locked", "Swap"):
+                groups[name][key] = groups[name].get(key, 0) + int(value.split()[0])
+    ranked = sorted(groups.items(), key=lambda item: -item[1].get("Rss", 0))
+    return dict(total_rss_kib=sum(g.get("Rss", 0) for g in groups.values()),
+                groups=[dict(name=k, **v) for k, v in ranked[:top]])
+
+
+def largest_files(root, top=30):
+    """Return total bytes and the largest regular files under root, without following links."""
+    files, total = [], 0
+    for directory, _, names in os.walk(root, onerror=lambda error: None):
+        for name in names:
+            try:
+                info = os.lstat(os.path.join(directory, name))
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                used = info.st_blocks * 512
+                total += used
+                files.append((used, os.path.join(directory, name)))
+    files.sort(reverse=True)
+    return dict(total_bytes=total, files=[dict(bytes=b, path=p) for b, p in files[:top]])
+
+
+def record_host_memory(directory, rank, local_rank):
+    """At a quiet point, write this process's mapping breakdown; local rank 0 adds /dev/shm and SysV shm.
+
+    Reads its own smaps (takes this process's mmap lock briefly), so call it only while healthy.
+    """
+    record = dict(rank=rank, unix_ns=time_ns())
+    try:
+        record["smaps"] = smaps_summary(Path("/proc/self/smaps").read_text())
+    except Exception as error:
+        record["smaps"] = f"error: {error!r}"
+    if local_rank == 0:
+        try:
+            record["dev_shm"] = largest_files("/dev/shm")
+        except Exception as error:
+            record["dev_shm"] = f"error: {error!r}"
+        try:
+            rows = Path("/proc/sysvipc/shm").read_text().splitlines()
+            record["sysv_shm"] = dict(segments=len(rows) - 1,
+                                      bytes=sum(int(r.split()[3]) for r in rows[1:] if len(r.split()) > 3))
+        except Exception as error:
+            record["sysv_shm"] = f"error: {error!r}"
+    write_json(directory / f"host-memory-rank-{rank}.json", record)
+
+
+def _append_jsonl(path, record):
+    try:
+        with path.open("a") as f:
+            f.write(json.dumps(record, separators=(",", ":")) + "\n")
+    except OSError:
+        pass
+
+
+def memory_mark(output, rank, event, update):
+    """Append PyTorch allocator, KFD VRAM and UCCL buffer sizes to output/stall/mem-marks-rank-N.jsonl.
+
+    KFD VRAM minus PyTorch reserved is the GPU memory held outside the caching allocator
+    (RCCL, UCCL, runtime). Never raises: diagnostics must not change the training outcome.
+    """
+    record = dict(event=event, update=update, rank=rank, unix_ns=time_ns())
+    try:
+        import torch
+
+        stats = torch.cuda.memory_stats()
+        record.update(allocated=torch.cuda.memory_allocated(), peak_allocated=torch.cuda.max_memory_allocated(),
+                      reserved=torch.cuda.memory_reserved(), peak_reserved=torch.cuda.max_memory_reserved(),
+                      inactive_split=stats.get("inactive_split_bytes.all.current"),
+                      alloc_retries=stats.get("num_alloc_retries"), ooms=stats.get("num_ooms"))
+    except Exception as error:
+        record["torch"] = f"error: {error!r}"
+    try:
+        root = Path(f"/sys/class/kfd/kfd/proc/{os.getpid()}")
+        record["kfd_vram"] = sum(int(p.read_text()) for p in root.glob("vram_*"))
+    except Exception as error:
+        record["kfd_vram"] = f"error: {error!r}"
+    try:
+        fused = sys.modules.get("megatron.core.transformer.moe.fused_a2a")
+        buffer = getattr(fused, "_buffer", None)
+        if buffer is not None:
+            record["uccl_buffer"] = dict(nvl=buffer.num_nvl_bytes, rdma=buffer.num_rdma_bytes)
+    except Exception as error:
+        record["uccl_buffer"] = f"error: {error!r}"
+    try:
+        (output / "stall").mkdir(exist_ok=True)
+        with (output / "stall" / f"mem-marks-rank-{rank}.jsonl").open("a") as f:
+            f.write(json.dumps(record, separators=(",", ":")) + "\n")
+    except OSError:
+        pass
+
+
+class StallCapture:
+    """Heartbeat every combined pipeline call from update 2 on; capture state when calls stop.
+
+    A rank-private beat file is non-empty while an update is armed and its mtime is the last
+    call boundary. A separate helper process runs gdb on this process and sends SIGUSR1, which
+    faulthandler turns into Python stacks without needing the GIL. A daemon thread dumps the
+    NCCL flight recorder when it can take the GIL. The helper also samples memory from start to
+    exit into mem-rank-N.jsonl: this process's /proc status and KFD VRAM on every rank, and
+    node-wide meminfo, cgroup, amdgpu and tmpfs usage on local rank 0. It reads no mmap-locked
+    /proc files, so it keeps sampling while the training process is wedged. All output goes to
+    output/stall/.
+    """
+
+    def __init__(self, output, rank, beat, *, local_rank=0, seconds=STALL_CAPTURE_SECS,
+                 memory_period=MEMORY_SAMPLE_SECS, owners=False, spawn=True):
+        self.rank, self.beat, self.seconds = rank, Path(beat), seconds
+        self.local_rank, self.owners = local_rank, owners
+        self.snapshots = owners and rank in MEMORY_SNAPSHOT_RANKS
+        self.dir = output / "stall"
+        self.dir.mkdir(exist_ok=True)
+        self.beat.write_bytes(b"")
+        if not spawn:
+            return
+        if any(key in os.environ for key in STALL_CAPTURE_ENV):
+            raise ValueError("stall capture settings must come only from the validator")
+        os.environ.update(STALL_CAPTURE_ENV)
+        # Kept open for the process lifetime: faulthandler writes to its descriptor.
+        self.python_stacks = (self.dir / f"python-rank-{rank}.txt").open("w")
+        faulthandler.register(signal.SIGUSR1, file=self.python_stacks, all_threads=True)
+        try:  # Allow the helper to ptrace this process under Yama ptrace_scope=1.
+            ctypes.CDLL(None, use_errno=True).prctl(0x59616D61, ctypes.c_ulong(-1), 0, 0, 0)
+        except (AttributeError, OSError):
+            pass
+        self.helper = subprocess.Popen([sys.executable, "-I", "-c", STALL_HELPER, str(os.getpid()),
+                                        str(self.beat), str(self.dir / f"gdb-rank-{rank}.txt"),
+                                        str(seconds), str(self.dir / f"mem-rank-{rank}.jsonl"),
+                                        str(int(local_rank == 0)), str(memory_period)])
+        Thread(target=self._watch, name="chonk-stall-watch", daemon=True).start()
+
+    def _watch(self):
+        dumped = False
+        while True:
+            sleep(5)
+            try:
+                armed, age = self.beat.stat().st_size > 0, time() - self.beat.stat().st_mtime
+            except OSError:
+                continue
+            if not armed:
+                dumped = False
+            elif age > self.seconds and not dumped:
+                dumped = True
+                self.dump_flight_recorder(age)
+
+    def dump_flight_recorder(self, age):
+        """Write this rank's NCCL flight recorder entries; record failure instead of raising."""
+        note = "dumped"
+        try:
+            from torch._C import _distributed_c10d as c10d
+
+            if hasattr(c10d, "_dump_nccl_trace_json"):
+                (self.dir / f"flight-recorder-rank-{self.rank}.json").write_bytes(c10d._dump_nccl_trace_json(True, False))
+            else:
+                (self.dir / f"flight-recorder-rank-{self.rank}.pkl").write_bytes(c10d._dump_nccl_trace(True, False, False))
+        except Exception as error:  # Diagnostics must never change the training outcome.
+            note = f"failed: {error!r}"
+        write_json(self.dir / f"stall-rank-{self.rank}.json",
+                   dict(rank=self.rank, stalled_s=round(age, 1), unix_ns=time_ns(), flight_recorder=note))
+        if self.snapshots:
+            dump_memory_snapshot(self.dir, self.rank, "stall")
+
+    @contextmanager
+    def observe(self, update, _config):
+        memory_mark(self.dir.parent, self.rank, "update_enter", update)
+        if self.snapshots and update == 1:
+            # Megatron has selected this rank's GPU by now; recording earlier could open a context on GPU 0.
+            start_memory_history(self.dir, self.rank)
+        if self.snapshots and update == 2:
+            dump_memory_snapshot(self.dir, self.rank, "update2-enter")
+        try:
+            with self._beating(update):
+                yield
+        finally:
+            memory_mark(self.dir.parent, self.rank, "update_exit", update)
+            if self.owners and update == 1:
+                record_host_memory(self.dir, self.rank, self.local_rank)
+                if self.snapshots:
+                    dump_memory_snapshot(self.dir, self.rank, "update1-exit")
+
+    @contextmanager
+    def _beating(self, update):
+        if update < 2:  # Update 1 includes compilation pauses; failures so far start in update 2.
+            yield
+            return
+        from megatron.core.pipeline_parallel import schedules
+
+        name = "combined_1f1b_schedule_for_interleaved_pipelining"
+        combined = getattr(schedules, name)
+
+        @wraps(combined)
+        def beating(*args, **kwargs):
+            os.utime(self.beat)
+            result = combined(*args, **kwargs)
+            os.utime(self.beat)
+            return result
+
+        self.beat.write_bytes(b"armed")
+        setattr(schedules, name, beating)
+        try:
+            yield
+        finally:
+            setattr(schedules, name, combined)
+            self.beat.write_bytes(b"")
+
+
+def timing_update_counter(training, get_args, get_rerun, steps=TIMING_SCREEN_STEPS, trace=None, on_update=None):
     """Check host update state without touching loss tensors or timing GPU work."""
     original = training.train_step
     bind = signature(original).bind if trace is not None else None
@@ -4304,6 +5007,8 @@ def timing_update_counter(training, get_args, get_rerun, steps=TIMING_SCREEN_STE
         if skip or save or early_exit or rerun.rerun_count != before or rerun.discarded_batches:
             raise ValueError(f"timing screen update {updates + 1} was skipped, rerun, or interrupted")
         updates += 1
+        if on_update is not None:
+            on_update(updates)
         return result
 
     training.train_step = step
@@ -4419,16 +5124,363 @@ class Update2Trace:
             self.active_call = None
 
 
+class CallTimer:
+    """Per-call CUDA-event and host times and received expert tokens on every rank, for PROFILE_UPDATES.
+
+    Events are recorded on the current stream at each combined-1F1B call boundary and read only after the update
+    returns, so the update has no added GPU waits. The token count reads host tensor metadata only.
+    """
+
+    def __init__(self, output, rank, sampling=None):
+        self.output, self.rank, self.sampling = output, rank, sampling
+
+    @contextmanager
+    def observe(self, update, _config):
+        if update not in PROFILE_UPDATES:
+            yield
+            return
+        import torch
+        from megatron.core import parallel_state
+        from megatron.core.pipeline_parallel import schedules
+        from megatron.core.transformer.moe.fused_a2a import FusedDispatch
+
+        from megatron.core.transformer.moe import token_dispatcher
+
+        name = "combined_1f1b_schedule_for_interleaved_pipelining"
+        combined = getattr(schedules, name)
+        raw_forward = vars(FusedDispatch)["forward"]
+        dispatch = FusedDispatch.forward
+        # The FP8 wire path is a plain function that token_dispatcher imported by name; patch that reference.
+        fp8_dispatch = getattr(token_dispatcher, "fused_fp8_dispatch_fwd", None)
+        rows, current = [], {}
+
+        @wraps(combined)
+        def timed(*args, **kwargs):
+            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            row = dict(call=len(rows) + 1, tokens=0, dispatches=0,
+                       host_start_ns=monotonic_ns(), cpu_start_ns=process_time_ns())
+            start.record()
+            current["row"] = row
+            try:
+                return combined(*args, **kwargs)
+            finally:
+                end.record()
+                row.update(host_end_ns=monotonic_ns(), cpu_end_ns=process_time_ns())
+                rows.append((row, start, end))
+                current.pop("row", None)
+
+        def count(result):
+            row = current.get("row")
+            if row is not None:
+                row["tokens"] += int(result[0].shape[0])
+                row["dispatches"] += 1
+            return result
+
+        def counted(*args, **kwargs):
+            return count(dispatch(*args, **kwargs))
+
+        def counted_fp8(*args, **kwargs):
+            return count(fp8_dispatch(*args, **kwargs))
+
+        setattr(schedules, name, timed)
+        FusedDispatch.forward = staticmethod(counted)
+        if fp8_dispatch is not None:
+            token_dispatcher.fused_fp8_dispatch_fwd = counted_fp8
+        if self.sampling is not None:
+            self.sampling.set()
+        try:
+            yield
+        finally:
+            setattr(schedules, name, combined)
+            FusedDispatch.forward = raw_forward
+            if fp8_dispatch is not None:
+                token_dispatcher.fused_fp8_dispatch_fwd = fp8_dispatch
+            if self.sampling is not None:
+                self.sampling.clear()
+        if not rows:
+            raise ValueError(f"no combined-1F1B calls timed in update {update}")
+        rows[-1][2].synchronize()
+        base = rows[0][1]
+        device = torch.cuda.current_device()
+        props = torch.cuda.get_device_properties(device)
+        calls = [dict(row, gpu_start_ms=base.elapsed_time(start), gpu_end_ms=base.elapsed_time(end))
+                 for row, start, end in rows]
+        (self.output / "calls").mkdir(exist_ok=True)
+        write_json(self.output / "calls" / f"update-{update}-rank-{self.rank}.json", dict(
+            rank=self.rank, update=update, host=socket.gethostname(), local_rank=int(os.environ["LOCAL_RANK"]),
+            pipeline_rank=parallel_state.get_pipeline_model_parallel_rank(), device=device,
+            pci=[getattr(props, key, None) for key in ("pci_domain_id", "pci_bus_id", "pci_device_id")],
+            anchor=dict(unix_ns=time_ns(), monotonic_ns=monotonic_ns()), numa=numa_placement(), calls=calls))
+
+
+def numa_placement():
+    """Summarize /proc/self/numa_maps: resident pages per NUMA node and the memory policies in use.
+
+    Device mappings without countable pages are not included; node-level samples cover those.
+    """
+    pages, policies, started = Counter(), Counter(), monotonic_ns()
+    try:
+        with open("/proc/self/numa_maps") as f:
+            for line in f:
+                fields = line.split()
+                if len(fields) > 1:
+                    policies[fields[1]] += 1
+                for field in fields[2:]:
+                    if field[:1] == "N" and "=" in field:
+                        node, count = field[1:].split("=", 1)
+                        if node.isdigit():
+                            pages[f"node{node}"] += int(count)
+    except OSError as error:
+        return dict(error=str(error))
+    return dict(pages=dict(pages), policies=dict(policies), read_ms=(monotonic_ns() - started) / 1e6)
+
+
+def start_gpu_telemetry(output, sampling):
+    """Sample every card's sysfs power, clocks, temperatures and busy percent while sampling is set."""
+    import glob
+
+    cards = {}
+    for path in sorted(glob.glob("/sys/class/drm/card*/device")):
+        files = {name: f for name in TELEMETRY_FILES
+                 for f in [*glob.glob(f"{path}/{name}"), *glob.glob(f"{path}/hwmon/hwmon*/{name}")][:1]}
+        cards[path.split("/")[4]] = dict(pci=os.path.basename(os.path.realpath(path)), files=files)
+    (output / "telemetry").mkdir(exist_ok=True)
+    stream = (output / "telemetry" / f"{socket.gethostname()}.jsonl").open("x")
+    print(json.dumps(dict(cards={c: dict(pci=v["pci"], files=sorted(v["files"])) for c, v in cards.items()}),
+                     separators=(",", ":")), file=stream, flush=True)
+
+    def read(path):
+        try:
+            with open(path) as f:
+                return int(f.read().split()[0])
+        except (OSError, ValueError, IndexError):
+            return None
+
+    def loop():
+        while True:
+            sampling.wait()
+            row = dict(monotonic_ns=monotonic_ns(), unix_ns=time_ns(),
+                       cards={c: {n: read(f) for n, f in v["files"].items()} for c, v in cards.items()})
+            try:
+                with open("/proc/loadavg") as f:
+                    row["loadavg"] = f.read().split()[:3]
+            except OSError:
+                pass
+            print(json.dumps(row, separators=(",", ":")), file=stream, flush=True)
+            sleep(TELEMETRY_SECS)
+
+    Thread(target=loop, name="apertus-gpu-telemetry", daemon=True).start()
+
+
+def exec_rocprof(output, rank):
+    """Relaunch only the selected rank using the pinned image's ROCm profiler."""
+    profiler = "/opt/venv/bin/rocprofv3"
+    directory = output / "rocprof" / f"rank-{rank}"
+    directory.mkdir(parents=True)
+    command = [profiler, "--kernel-trace", "--hip-runtime-trace", "--rccl-trace",
+               "--marker-trace", "--selected-regions", "--selected-regions-ref-count", "-d", str(directory),
+               "--", sys.executable, *sys.argv]
+    write_json(directory / "launch.json", dict(rank=rank, host=socket.gethostname(), argv=command))
+    os.environ[PROFILE_CHILD] = "1"
+    os.execv(profiler, command)
+
+
+class RocprofWindows:
+    """Capture consecutive steady calls (eight by default) and the optimizer on each measured update."""
+
+    calls, per_call = PROFILE_CALLS, False
+
+    def __init__(self, output, rank, calls=PROFILE_CALLS, per_call=False):
+        import ctypes
+
+        self.calls, self.per_call = calls, per_call
+        lib = ctypes.CDLL("librocprofiler-sdk-roctx.so.1")
+        self.resume = lib.roctxProfilerResume
+        self.pause = lib.roctxProfilerPause
+        self.push = lib.roctxRangePushA
+        self.pop = lib.roctxRangePop
+        self.resume.argtypes = self.pause.argtypes = [ctypes.c_uint32]
+        self.push.argtypes = [ctypes.c_char_p]
+        self.pop.argtypes = []
+        self.output, self.rank = output, rank
+
+    @contextmanager
+    def window(self, label):
+        start_ns = monotonic_ns()
+        if self.resume(0) != 0:
+            raise RuntimeError(f"ROCTx resume failed: {label}")
+        try:
+            if self.push(label.encode()) < 0:
+                raise RuntimeError(f"ROCTx range push failed: {label}")
+            try:
+                yield
+            finally:
+                if self.pop() < 0:
+                    raise RuntimeError(f"ROCTx range pop failed: {label}")
+        finally:
+            if self.pause(0) != 0:
+                raise RuntimeError(f"ROCTx pause failed: {label}")
+        print(f"rocprof window complete: rank={self.rank} {label}", flush=True)
+        write_json(self.output / f"{label}-rank-{self.rank}.json",
+                   dict(rank=self.rank, label=label, pid=os.getpid(), host=socket.gethostname(),
+                        start_ns=start_ns, end_ns=monotonic_ns()))
+
+    @contextmanager
+    def observe(self, update, _config):
+        from contextlib import ExitStack
+
+        if update not in PROFILE_UPDATES:
+            yield
+            return
+        from megatron.core import parallel_state
+        from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
+        from megatron.core.pipeline_parallel import schedules
+
+        if parallel_state.get_pipeline_model_parallel_rank() != self.rank // 16:
+            raise ValueError(f"unexpected profiled pipeline rank: {self.rank}")
+        name = "combined_1f1b_schedule_for_interleaved_pipelining"
+        combined = getattr(schedules, name)
+        owner = LayerWiseDistributedOptimizer
+        # MD decoupling with --check-grad-norm takes this path in train_step.
+        step = owner.step_after_grad_norm
+        calls = steps = 0
+        windows = ExitStack()
+        last = PROFILE_START_CALL + self.calls - 1
+
+        @wraps(combined)
+        def combined_with_capture(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == PROFILE_START_CALL:
+                windows.enter_context(self.window(f"apertus-update-{update}-steady"))
+            ranged = self.per_call and PROFILE_START_CALL <= calls <= last
+            if ranged and self.push(f"apertus-update-{update}-call-{calls}".encode()) < 0:
+                raise RuntimeError(f"ROCTx range push failed: call {calls}")
+            try:
+                result = combined(*args, **kwargs)
+            finally:
+                if ranged and self.pop() < 0:
+                    raise RuntimeError(f"ROCTx range pop failed: call {calls}")
+            if calls == last:
+                windows.close()
+            return result
+
+        @wraps(step)
+        def step_with_capture(*args, **kwargs):
+            nonlocal steps
+            steps += 1
+            if calls < last or steps != 1:
+                raise ValueError("unexpected optimizer boundary during profiling")
+            with self.window(f"apertus-update-{update}-optimizer"):
+                return step(*args, **kwargs)
+
+        setattr(schedules, name, combined_with_capture)
+        owner.step_after_grad_norm = step_with_capture
+        try:
+            with windows:
+                yield
+                if calls < last or steps != 1:
+                    raise ValueError(f"incomplete capture: update {update}, {calls} schedule calls, {steps} optimizer steps")
+        finally:
+            setattr(schedules, name, combined)
+            owner.step_after_grad_norm = step
+
+
+def call_timing_artifacts(output):
+    """Require per-call timing from every rank for each profiled update and telemetry from every node."""
+    summary = {}
+    for update in PROFILE_UPDATES:
+        medians = []
+        for rank in range(WORLD):
+            row = json.loads((output / "calls" / f"update-{update}-rank-{rank}.json").read_text())
+            calls = row["calls"]
+            spans = [c["gpu_end_ms"] - c["gpu_start_ms"] for c in calls]
+            if (row["rank"] != rank or len(calls) < 2 * PROFILE_START_CALL
+                    or any(not math.isfinite(x) or x <= 0 for x in spans)):
+                raise ValueError(f"invalid call timing for rank {rank}, update {update}")
+            medians.append(median(spans))
+        summary[f"update_{update}"] = dict(ranks=WORLD, median_call_ms=dict(min=min(medians), max=max(medians)))
+    nodes = sorted((output / "telemetry").glob("*.jsonl"))
+    samples = [len(path.read_text().splitlines()) - 1 for path in nodes]
+    if len(nodes) != WORLD // 4 or min(samples) < 1:
+        raise ValueError("missing GPU telemetry samples")
+    summary["telemetry"] = dict(nodes=len(nodes), samples=dict(min=min(samples), max=max(samples)))
+    return summary
+
+
+def profile_artifacts(output, ranks=PROFILE_RANKS):
+    """Require labeled windows and nonempty GPU dispatch evidence for each sampled rank."""
+    import sqlite3
+
+    traces = []
+    labels = {f"apertus-update-{update}-{phase}" for update in PROFILE_UPDATES
+              for phase in ("steady", "optimizer")}
+    for rank in ranks:
+        root = output / "rocprof" / f"rank-{rank}"
+        receipts = [json.loads((output / f"{label}-rank-{rank}.json").read_text()) for label in labels]
+        pids = {row["pid"] for row in receipts}
+        if len(pids) != 1 or any(row["rank"] != rank or row["end_ns"] <= row["start_ns"] for row in receipts):
+            raise ValueError(f"invalid profile window evidence for rank {rank}")
+        pid, = pids
+        path, = root.rglob(f"{pid}_results.db")
+        with sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True) as db:
+            recorded = {row[0] for row in db.execute("SELECT DISTINCT name FROM regions WHERE name LIKE 'apertus-update-%'")}
+            if not labels <= recorded or not db.execute("SELECT 1 FROM rocpd_kernel_dispatch LIMIT 1").fetchone():
+                raise ValueError(f"empty or incomplete ROCpd trace for rank {rank}")
+        traces.append(str(path.relative_to(output)))
+    return traces
+
+
 def run_timing_screen(output, source, entrypoint, argv, frozen):
     """Keep only startup identity and a host-only update counter in the timing child."""
-    eager = frozen["experiment"] in EAGER_TRAINING_PROFILES
-    manifest = UPDATE2_EAGER_SNAPSHOT[2] if eager else POST_COMBINE_MANIFEST
+    eager = frozen["experiment"] in (*WARM_LAYOUT_PROFILES, *EAGER_TRAINING_PROFILES)
+    manifest = (FC2_PAD_SNAPSHOT[2] if frozen["experiment"] in FC2_PAD_PROFILES
+                else UPDATE2_EAGER_SNAPSHOT[2] if eager else POST_COMBINE_MANIFEST)
     if (argv != frozen["args"] or entrypoint != frozen["entrypoint"]
             or any(os.environ.get(k) != v for k, v in frozen["environment"].items())
             or (eager and "APERTUS_GPU_MEM_CAP_GIB" in os.environ)
             or int(os.environ["WORLD_SIZE"]) != WORLD
             or sha256(Path("/apertus/source/manifest.json")) != manifest):
         raise ValueError("live and frozen timing screen inputs disagree")
+    relief = frozen["experiment"] == VPP4_OVERLAP_RELIEF
+    if relief:  # After the live/frozen check, before CK prewarm or train() can create a communicator.
+        os.environ.update(MEMORY_RELIEF_ENV)
+    owners = frozen["experiment"] == VPP4_OVERLAP_OWNERS
+    rccl_env = {VPP4_OVERLAP_OWNERS: MEMORY_OWNERS_ENV, VPP4_OVERLAP_NCCL16: NCCL16_ENV,
+                VPP2_OVERLAP_NCCL16: NCCL16_ENV, VPP2_OVERLAP_ROCPROF: NCCL16_ENV,
+                VPP2_GEMM_TUNE: GEMM_TUNE_ENV, VPP2_KERNARG: KERNARG_ENV,
+                VPP2_TUNED: TUNED_ENV, VPP2_TUNED_ROCPROF: TUNED_ENV,
+                VPP2_BATCHED_TUNED_ROCPROF: LOADED_TUNING_ENV,
+                VPP2_CALLS_ROCPROF: {**NCCL16_ENV, **LOADED_TUNING_ENV},
+                VPP2_MEMBIND: {**NCCL16_ENV, **LOADED_TUNING_ENV},
+                VPP2_FC2_PAD: {**NCCL16_ENV, **LOADED_TUNING_ENV},
+                VPP2_FC2_PAD_ROCPROF: {**NCCL16_ENV, **LOADED_TUNING_ENV}}.get(frozen["experiment"], {})
+    if "HSA_KERNARG_POOL_SIZE" in rccl_env:
+        import torch
+
+        if torch.cuda.is_initialized():
+            raise ValueError("HIP is already initialized; HSA_KERNARG_POOL_SIZE would be ignored")
+    if frozen["experiment"] in (VPP2_GEMM_TUNE, VPP2_TUNED, VPP2_TUNED_ROCPROF):
+        (output / "te-algos").mkdir(exist_ok=True)
+        rccl_env = {**rccl_env, "TE_HIPBLASLT_ALGO_SAVE": str(output / "te-algos" / f"rank-{os.environ['RANK']}.csv")}
+    if frozen["experiment"] in (VPP2_TUNED, VPP2_TUNED_ROCPROF):
+        (output / "tunableop").mkdir(exist_ok=True)
+        # TunableOp replaces %d with the device ordinal; the rank keeps per-rank files distinct.
+        rccl_env = {**rccl_env, "PYTORCH_TUNABLEOP_FILENAME": str(output / "tunableop" / f"rank-{os.environ['RANK']}-%d.csv")}
+    if frozen["experiment"] in LOADED_TUNING_PROFILES:
+        # Rank-private copies: no rank reads a file another rank may be writing. TunableOp replaces %d with
+        # the device ordinal (the local rank) and may rewrite its file at exit.
+        tuned = output / "tuned-gemm"
+        tuned.mkdir(exist_ok=True)
+        rank_id, local = os.environ["RANK"], os.environ["LOCAL_RANK"]
+        (tuned / f"tunableop-rank-{rank_id}-{local}.csv").write_text(TUNABLEOP_777797)
+        (tuned / f"te-algos-rank-{rank_id}.csv").write_text(TE_ALGOS_777797)
+        rccl_env = {**rccl_env, "PYTORCH_TUNABLEOP_FILENAME": str(tuned / f"tunableop-rank-{rank_id}-%d.csv"),
+                    "TE_HIPBLASLT_ALGO_LOAD": str(tuned / f"te-algos-rank-{rank_id}.csv")}
+    if rccl_env:
+        if any(key in os.environ for key in rccl_env):
+            raise ValueError("RCCL and TE diagnostic settings must come only from the validator")
+        os.environ.update(rccl_env)
     rank = int(os.environ["RANK"])
     steps = int(option(argv, "--train-iters"))
     ck = []
@@ -4440,6 +5492,8 @@ def run_timing_screen(output, source, entrypoint, argv, frozen):
     seed = prewarm_ck(output, rank, emit)
     finder = install_kda_release()
     observer = {}
+    stream_workspaces = frozen["experiment"] in STREAM_WORKSPACE_PROFILES
+    stall_capture = frozen["experiment"] in STALL_CAPTURE_PROFILES
     trace_file = (output / f"update2-progress-rank-{rank}.jsonl").open("x") if diagnostic else nullcontext()
     with trace_file as stream:
         def before_run():
@@ -4448,7 +5502,29 @@ def run_timing_screen(output, source, entrypoint, argv, frozen):
 
             importlib.import_module("fla.ops.kda.chunk")
             verify_kda_release_imports()
-            trace = None
+            calls_profile = frozen["experiment"] in CALLS_ROCPROF_PROFILES
+            trace = (RocprofWindows(output, rank, calls=CALLS_PROFILE_CALLS if calls_profile else PROFILE_CALLS,
+                                    per_call=calls_profile).observe
+                     if frozen["experiment"] in ROCPROF_PROFILES and rank in profile_ranks(frozen["experiment"])
+                     else None)
+            if stall_capture:
+                beat = Path(os.environ["XDG_CACHE_HOME"]).parent / "stall-beat"
+                trace = StallCapture(output, rank, beat, local_rank=int(os.environ["LOCAL_RANK"]),
+                                     owners=owners).observe
+            if frozen["experiment"] in CALL_TIMER_PROFILES:
+                sampling = None
+                if os.environ["LOCAL_RANK"] == "0":
+                    sampling = ThreadEvent()
+                    start_gpu_telemetry(output, sampling)
+                timer, inner = CallTimer(output, rank, sampling).observe, trace
+
+                def trace(update, config):
+                    # The timer wraps outermost, so ROCprof call ranges and stall markers sit inside timed calls.
+                    stack = ExitStack()
+                    stack.enter_context(timer(update, config))
+                    if inner is not None:
+                        stack.enter_context(inner(update, config))
+                    return stack
             if stream is not None:
                 import torch
                 from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
@@ -4474,7 +5550,33 @@ def run_timing_screen(output, source, entrypoint, argv, frozen):
                 def trace(update, config):
                     return tracer.observe(update, config, training, schedules, LayerWiseDistributedOptimizer,
                                           FusedDispatch, FusedCombine, ResidentFP8Experts)
-            observer["updates"] = timing_update_counter(training, get_args, get_rerun_state_machine, steps, trace)
+            if stream_workspaces:
+                observer["workspaces"] = install_stream_workspaces(grouped=stall_capture)
+            if stream_workspaces and not stall_capture:
+                # Dump all Python stacks to the rank log if an update stalls; re-armed per update.
+                faulthandler.dump_traceback_later(UPDATE_STALL_DUMP_SECS, repeat=True)
+
+            def record_allocator(update):
+                from torch import cuda
+
+                write_json(output / f"allocator-update-{update}-rank-{rank}.json", dict(
+                    rank=rank, update=update, allocated_bytes=cuda.memory_allocated(),
+                    peak_allocated_bytes=cuda.max_memory_allocated(), reserved_bytes=cuda.memory_reserved(),
+                    peak_reserved_bytes=cuda.max_memory_reserved(),
+                    **({"te_stream_workspaces": observer["workspaces"]()} if stream_workspaces else {}),
+                ))
+                if stream_workspaces and not stall_capture:
+                    faulthandler.dump_traceback_later(UPDATE_STALL_DUMP_SECS, repeat=True)
+                if relief:
+                    # Return the allocator's free cached segments to the OS: on an APU they are node RAM.
+                    cuda.empty_cache()
+                    cuda.reset_peak_memory_stats()  # The next allocator sample then holds that update's peaks.
+                    memory_mark(output, rank, "after_empty_cache", update)
+
+            observer["updates"] = timing_update_counter(
+                training, get_args, get_rerun_state_machine, steps, trace,
+                on_update=record_allocator if frozen["experiment"] in (*VPP4_PROFILES, *VPP2_FITS) else None,
+            )
 
         try:
             train(output, source, entrypoint, argv, before_run=before_run)
@@ -4485,9 +5587,17 @@ def run_timing_screen(output, source, entrypoint, argv, frozen):
             import torch
 
             torch.distributed.destroy_process_group()
-            write_json(output / f"timing-screen-rank-{rank}.json",
-                       dict(rank=rank, ck=ck, kda=evidence, updates=observer["updates"]()))
+            receipt = dict(rank=rank, ck=ck, kda=evidence, updates=observer["updates"]())
+            if relief:
+                receipt["memory_relief_env"] = {k: os.environ.get(k) for k in MEMORY_RELIEF_ENV}
+            if rccl_env:
+                receipt["rccl_env"] = {k: os.environ.get(k) for k in rccl_env}
+            if stream_workspaces:
+                receipt["te_stream_workspaces"] = observer["workspaces"]()
+            write_json(output / f"timing-screen-rank-{rank}.json", receipt)
         finally:
+            if stream_workspaces and not stall_capture:
+                faulthandler.cancel_dump_traceback_later()
             sys.meta_path.remove(finder)
 
 
@@ -4555,6 +5665,40 @@ def check_timing_screen(run):
         scope = "first unprofiled 60-update warm measurement; repeat required for qualification"
     elif frozen["experiment"] == UPDATE2_EAGER_SEED:
         scope = "one-update cold eager cache seed; not warm reuse"
+    elif frozen["experiment"] == VPP4_FIT:
+        scope = f"{steps}-update VPP4 memory fit; not throughput qualification"
+    elif frozen["experiment"] == VPP4_OVERLAP_FIT:
+        scope = f"{steps}-update VPP4 overlapped-P2P lazy-NCCL run; not throughput qualification"
+    elif frozen["experiment"] == VPP2_FC2_PAD:
+        scope = (f"{steps}-update VPP2_MEMBIND run on fork commit 804dfd1 (zero-padded FC2 dgrad/wgrad output),"
+                 " cold compiler cache; not throughput qualification")
+    elif frozen["experiment"] == VPP2_MEMBIND:
+        scope = (f"{steps}-update VPP2 batched-P2P run (RCCL 16 channels, loaded GEMM choices) with srun"
+                 " --mem-bind=local, memory samples and per-call timing; not throughput qualification")
+    elif frozen["experiment"] == VPP2_TUNED:
+        scope = (f"{steps}-update VPP2 overlapped-P2P run (RCCL 16 channels) with PyTorch TunableOp and TE hipBLASLt"
+                 " tuning (1000 candidates); fault test only")
+    elif frozen["experiment"] == VPP2_KERNARG:
+        scope = f"{steps}-update VPP2 overlapped-P2P run (RCCL 16 channels) with HSA_KERNARG_POOL_SIZE=12 MiB; fault test only"
+    elif frozen["experiment"] == VPP2_GEMM_TUNE:
+        scope = (f"{steps}-update VPP2 overlapped-P2P TE hipBLASLt tuning run (RCCL 16 channels); only the saved"
+                 " algorithm CSVs are a result, numerics are not")
+    elif frozen["experiment"] == VPP2_OVERLAP_NCCL16:
+        scope = (f"{steps}-update VPP2 overlapped-P2P run with RCCL capped at 16 ring/P2P channels, memory samples"
+                 " and stall capture; fault test only")
+    elif frozen["experiment"] == VPP4_OVERLAP_NCCL16:
+        scope = (f"{steps}-update VPP4 overlapped-P2P run with RCCL capped at 16 ring/P2P channels, memory samples"
+                 " and stall capture; fault test only")
+    elif frozen["experiment"] == VPP4_OVERLAP_OWNERS:
+        scope = (f"{steps}-update VPP4 overlapped-P2P memory-owner diagnosis (allocator snapshots, RCCL ALLOC"
+                 " log, host mappings, NUMA) with stall capture; fault test only")
+    elif frozen["experiment"] == VPP4_OVERLAP_RELIEF:
+        scope = (f"{steps}-update VPP4 overlapped-P2P memory relief (lazy RCCL connect, empty_cache per update)"
+                 " with stall capture; fault test only")
+    elif frozen["experiment"] == VPP4_OVERLAP_STALL:
+        scope = f"{steps}-update VPP4 overlapped-P2P stall capture with per-stream TE workspaces; fault test only"
+    elif frozen["experiment"] == VPP4_OVERLAP_WS:
+        scope = f"{steps}-update VPP4 overlapped-P2P run with per-stream TE workspaces; fault test only"
     else:
         scope = "two-update fault trace; not throughput" if diagnostic else "checkpoint-free timing screen"
     boundaries = [(event, update) for update in range(1, steps + 1)
@@ -4568,23 +5712,36 @@ def check_timing_screen(run):
             raise ValueError("unexpected checkpoint output")
         if sha256(run / "auxiliary.py") != KDA_RELEASE["sha256"]:
             raise ValueError("retained KDA module bytes changed")
-        if frozen["experiment"] in EAGER_TRAINING_PROFILES:
-            if "> requesting eager NCCL initialization with a bound GPU" not in (
+        if frozen["experiment"] in (*WARM_LAYOUT_PROFILES, *EAGER_TRAINING_PROFILES):
+            eager_logged = "> requesting eager NCCL initialization with a bound GPU" in (
                 output / "rank-0.log"
-            ).read_text(errors="replace"):
-                raise ValueError("missing eager NCCL startup evidence")
+            ).read_text(errors="replace")
+            if eager_logged != (frozen["experiment"] not in LAZY_NCCL_PROFILES):
+                raise ValueError("eager NCCL startup evidence does not match the profile")
             if any(not (output / f"buddyinfo-{rank}.txt").stat().st_size for rank in range(0, WORLD, 4)):
                 raise ValueError("missing node startup telemetry")
         hydrated = []
         for rank in range(WORLD):
             receipt = json.loads((output / f"timing-screen-rank-{rank}.json").read_text())
             imports = json.loads((output / f"imports-{rank}.json").read_text())
+            if (frozen["experiment"] in STREAM_WORKSPACE_PROFILES
+                    and receipt.get("te_stream_workspaces", {}).get("general", 0) < 2):
+                raise ValueError(f"rank {rank} did not use separate TE workspaces per stream")
             if (receipt["rank"] != rank or receipt["updates"] != steps
                     or receipt["kda"] != {k: KDA_RELEASE[k] for k in ("commit", "sha256")}
                     or imports["verified_modules"] <= 0):
                 raise ValueError(f"incomplete timing screen receipt for rank {rank}")
             text = (output / f"rank-{rank}.log").read_text(errors="replace")
             verify_ck_rank(receipt["ck"], text, rank, handoffs[rank // 4])
+            if frozen["experiment"] in (*VPP4_PROFILES, *VPP2_FITS):
+                for update in range(1, steps + 1):
+                    allocator = json.loads((output / f"allocator-update-{update}-rank-{rank}.json").read_text())
+                    if (allocator["rank"] != rank or allocator["update"] != update
+                            or not 0 < allocator["allocated_bytes"] <= allocator["peak_allocated_bytes"]
+                            <= allocator["peak_reserved_bytes"]
+                            or not allocator["allocated_bytes"] <= allocator["reserved_bytes"]
+                            <= allocator["peak_reserved_bytes"]):
+                        raise ValueError(f"invalid allocator sample for rank {rank}, update {update}")
             if diagnostic:
                 trace = [json.loads(line) for line in
                          (output / f"update2-progress-rank-{rank}.jsonl").read_text().splitlines()]
@@ -4596,8 +5753,9 @@ def check_timing_screen(run):
             if generation:
                 row = json.loads((output / f"cache-hydration-rank-{rank}.json").read_text())
                 if (row.pop("rank") != rank or row["generation"] != generation
-                        or ((performance or frozen["experiment"] == UPDATE2_EAGER)
-                            and row["sha256"] != UPDATE2_EAGER_PAYLOAD)
+                        or ((performance or frozen["experiment"] in (UPDATE2_EAGER, *WARM_LAYOUT_PROFILES))
+                            and row["sha256"] != (FC2_PAD_PAYLOAD if frozen["experiment"] in FC2_PAD_PROFILES
+                                                  else UPDATE2_EAGER_PAYLOAD))
                         or min(row["payload_bytes"], row["files"], row["triton_objects"]) <= 0):
                     raise ValueError(f"rank {rank} lacks verified warm cache hydration")
                 hydrated.append(row)
@@ -4611,6 +5769,11 @@ def check_timing_screen(run):
         later = [row["seconds"] for row in rows[1:]]
         if later:
             result["later_seconds"] = dict(min=min(later), max=max(later), median=median(later), mean=mean(later))
+        if frozen["experiment"] in ROCPROF_PROFILES:
+            result.update(scope="bounded ROCm traces; not throughput",
+                          traces=profile_artifacts(output, profile_ranks(frozen["experiment"])))
+        if frozen["experiment"] in CALL_TIMER_PROFILES:
+            result["call_timing"] = call_timing_artifacts(output)
         result.update(status="passed", ranks=WORLD, updates=rows)
     except Exception as exc:
         result["error"] = str(exc)
@@ -4992,6 +6155,10 @@ if __name__ == "__main__":
         output, source = Path(sys.argv[2]), Path(sys.argv[3])
         frozen = json.loads((output.parent / "resolved.json").read_text())
         if timing_screen_profile(frozen):
+            rank = int(os.environ["RANK"])
+            if (frozen["experiment"] in ROCPROF_PROFILES and rank in profile_ranks(frozen["experiment"])
+                    and PROFILE_CHILD not in os.environ):
+                exec_rocprof(output, rank)
             run_timing_screen(output, source, sys.argv[4], sys.argv[5:], frozen)
         else:
             run_training(output, source, sys.argv[4], sys.argv[5:])

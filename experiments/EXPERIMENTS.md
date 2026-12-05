@@ -541,6 +541,164 @@ All 16 samples are included; this is an early-window baseline, not a completed 6
 The [guarded FC1-replay-off performance arm](chonk-native-fnuz-eager-performance-fc1-off-i910bfcf936d3/experiment.toml) requests the same warm, unprofiled 60-update workload with only `--moe-resident-fp8-fnuz-recompute-fc1` removed from the training arguments.
 Per user direction it goes straight to performance without a fit run or added telemetry and keeps the same pinned read-only cache input, but effective cache hits can differ with the branch of execution.
 Use the same 11–26 and 45–60 windows, report any incomplete windows separately, and compare only 11–26 against `771648` because that control was cancelled after update 26.
+
+### Balanced random-router ROCm profile
+
+The [balanced ROCm profile](chonk-pp-balance-rocprof-m0aa4b4f0546b-i910bfcf936d3/experiment.toml) moves layers 4, 14, and 19 relative to random-router profile `775011`.
+With layer numbering starting at one, stage 0 holds 1–4 and 19–24, stage 1 holds 5–8 and 25–30, stage 2 holds 9–13 and 31–36, and stage 3 holds 14–18 and 37–42.
+Stage totals are 10/10/11/11, with the embedding on stage 0 and the LM head on stage 3.
+The source, image, batch, random top-8 routing, eager RCCL and overlap policy are unchanged from the profiled reference.
+
+Use the same pinned warm cache and FLA archive in the data root.
+The launcher uses general `mi300` placement without a host list, 16 nodes with four ranks per node, and a 1:45 wall-time bound.
+Use `--dependency` when necessary to avoid concurrent investigation allocations over the site budget.
+
+```bash
+uv run --locked apertus run experiments/chonk-pp-balance-rocprof-m0aa4b4f0546b-i910bfcf936d3 \
+  --site "$SITE" --checkout "$MEGATRON" --data-root "$DATA_ROOT" \
+  --submit --time 01:45:00 --cache-mode warm \
+  --cache-generation c8c6a9da570a0897de638e795da0a4f8bf82fd5a48939b4134a6c30c27562362
+```
+
+Updates 1–2 warm up without recording, and updates 3–4 capture steady combined calls 33–40 and the optimizer update body on ranks 0, 16, 32, and 48.
+The validator requires finite unskipped updates, exact cache hydration, verified CK reuse, and all four labeled ROCpd databases under `output/rocprof/`.
+There is no checkpointing or cache publication.
+Report allocations and per-stage PyTorch memory samples as well as seconds per update and tokens per second per GPU.
+Different hosts, short warm-up, and tracing overhead limit interpretation; the captured updates do not qualify a throughput change.
+
+Job `775360` completed its first warm-up update in 498.138 s (526.25 tokens/s/GPU).
+It logged HSA exceptions on 11 PP3 ranks during update 2, before profiling started, and was cancelled.
+The [batched P2P follow-up](chonk-pp-balance-batched-p2p-rocprof-m0aa4b4f0546b-i910bfcf936d3/experiment.toml) uses the same layout, cache, and capture windows.
+Use the launch command above with the new experiment directory. Keep eager RCCL and MoE expert communication overlap enabled.
+The only training argument added is `--no-overlap-p2p-communication`, which selects batched pipeline transfers.
+
+The [VPP4 memory-fit probe](chonk-vpp4-batched-p2p-fit-m0aa4b4f0546b-i910bfcf936d3/experiment.toml) uses the same eager, batched P2P settings and physical stage totals as `775429`.
+It splits PP0 into chunks of 2/3/2/3 layers and moves dense layer 3 to PP1.
+Use the same warm-cache launch command with this experiment directory and `--time 02:00:00`.
+The training process has a separate limit of 1 hour 50 minutes, leaving time for startup and cleanup in the allocation.
+The run stops after four updates without ROCprof or checkpointing and records current allocations and cumulative PyTorch allocator peaks after each update on all 64 ranks.
+This test checks fit; it is not a steady-state throughput comparison.
+
+The [VPP4 ROCprof run](chonk-vpp4-batched-p2p-rocprof-m0aa4b4f0546b-i910bfcf936d3/experiment.toml) uses the same VPP4 training arguments, time limits, and memory snapshots.
+Use `--time 02:00:00` and the same pinned warm cache.
+It captures the same update 3–4 windows and four sampled ranks as the VPP2 profile, and requires all four trace databases before reporting success.
+
+The [VPP4 overlapped-P2P run](chonk-vpp4-overlap-p2p-lazy-nccl-fit-m0aa4b4f0546b-i910bfcf936d3/experiment.toml) removes `--eager-nccl-init` and `--no-overlap-p2p-communication` from the VPP4 fit arguments and changes nothing else.
+Pipeline sends and receives then overlap with compute instead of running as one batch with a device synchronization after each call, and NCCL communicators initialize lazily.
+Use the same warm-cache launch command, `--reservation cscs`, and `--time 02:00:00`; the run has four updates, allocator snapshots, and no ROCprof.
+The validator requires that rank 0 does not log eager NCCL initialization.
+Two settings change together, so a failure does not identify which one caused it; the overlapped VPP2 job `775360` hit update-2 HSA exceptions with eager initialization enabled.
+Job `776022` passed update 1 in 528.6 s and then hung in update 2.
+PP0 ranks outside node 1 and all PP1 ranks raised `DeepEP error: timeout (dispatch CPU)` after 600 s, and node-1 ranks 5–7 later trapped in the UCCL intranode barrier, which reports as an HSA hardware exception.
+
+The [per-stream workspace fault test](chonk-vpp4-overlap-p2p-ws-per-stream-m0aa4b4f0546b-i910bfcf936d3/experiment.toml) repeats the `776022` workload.
+Its validator gives TransformerEngine's `general_gemm` one hipBLASLt workspace per CUDA stream instead of one per device, because Megatron runs the latent FC2 GEMMs on the MoE communication stream.
+It also dumps all Python stacks to the rank log when an update makes no progress for 900 s, and it requires at least two per-stream workspaces on every rank.
+A passing run would support, but not prove, a workspace race; the overlapped-P2P failure has been intermittent.
+Job `777066` passed update 1 in 501.4 s and failed 5.5 minutes into update 2 with HSA hardware exceptions on PP3 ranks 48, 49, and 61; ranks 48 and 49 aborted, and Slurm reported `FAILED` after 29:28.
+Per-stream TE workspaces therefore did not prevent the update-2 failure; the workspace race is not established as its cause.
+That run split only the `general_gemm` workspace; the resident FP8 experts use TE's separate grouped-GEMM workspace list, which stayed shared.
+
+The [stall capture run](chonk-vpp4-overlap-p2p-stall-capture-m0aa4b4f0546b-i910bfcf936d3/experiment.toml) repeats the `776022` workload with per-stream general and grouped TE workspaces, recorded after every update.
+From update 2, each combined pipeline call refreshes a rank-private heartbeat; after 90 s without a call, each rank writes its NCCL flight recorder, Python stacks, and a gdb backtrace under `output/stall/`.
+The validator sets the flight recorder and NCCL watchdog-dump variables in-process, because the warm compiler-cache key includes the experiment environment.
+Job `777125` failed warm-cache staging before training when those variables were in `experiment.toml`.
+Job `777126` stalled in update 2: 58 of 64 ranks waited in forward FP8 internode dispatch, while the four node-1 ranks were wedged in the kernel and wrote their dumps minutes late.
+Slurm reported about 1 GB free on that node, and it stayed in `COMPLETING` after cancellation.
+Per-stream TE workspaces were active on every rank, so shared TE workspaces do not cause the stall.
+The validator now also samples memory every 2 s from start to exit into `output/stall/mem-rank-N.jsonl`, from a helper process that keeps running while the trainer is wedged.
+Every rank records its `/proc` status (RSS split, pinned, locked) and KFD VRAM and queue count; local rank 0 adds node `meminfo`, job cgroup `memory.stat`, amdgpu VRAM and GTT use, `/dev/shm` and `/tmp` use, and reclaim counters.
+This locates the memory that runs out in update 2, which PyTorch's allocator does not report.
+Job `777304` (memory samples, `nid002922` excluded) failed the same way after 26 min 45 s.
+On MI300A, GPU allocations are GTT pages in node RAM; PP0 and PP3 nodes reached 0-3 GiB available within about 20 s of update 2 starting, while host-side memory stayed flat.
+After update 1, each rank held 93-103 GiB of GPU memory, of which 25-29 GiB was outside PyTorch's allocator.
+The exhausted node followed the pipeline stage, not the host, so the stall is a node memory exhaustion rather than a faulty node.
+
+The [memory relief run](chonk-vpp4-overlap-p2p-mem-relief-m0aa4b4f0546b-i910bfcf936d3/experiment.toml) repeats `777304` with two memory reductions.
+The validator sets `NCCL_RUNTIME_CONNECT=1` in-process before any communicator exists, overriding the experiment's `0`, so RCCL connects only the paths it uses; the experiment environment stays unchanged to keep the warm cache key.
+After each update it calls `torch.cuda.empty_cache()` and resets peak statistics, so the allocator returns free cached segments to node RAM and each allocator sample holds that update's peaks.
+Each rank also appends PyTorch allocator, KFD VRAM and UCCL buffer sizes at every update boundary to `output/stall/mem-marks-rank-N.jsonl`.
+Job `777345` stalled the same way: `NCCL_RUNTIME_CONNECT=1` had no effect because RCCL needs cuMem for lazy connection, and these nodes run kernel 6.4 (cuMem requires 6.8 or later).
+Its marks showed optimizer state created in the first step (8-17 GiB per rank) and 22-25 GiB per rank of GPU memory outside PyTorch.
+
+The [memory owner run](chonk-vpp4-overlap-p2p-mem-owners-m0aa4b4f0546b-i910bfcf936d3/experiment.toml) repeats `777304` with PyTorch allocation history and snapshots on ranks 0, 4, 16 and 60, the RCCL ALLOC log, per-process mapping breakdowns and per-NUMA samples.
+Job `777433` showed that RCCL holds 17.6 GiB per rank: 7.8 GiB of 2 MiB-aligned intra-node IPC buffers for 1,056 connections, from 48 channels on each of 12 communicators, and about 7.5 GiB of inter-node P2P pools sized by 64 channels.
+About 13 GiB per rank also sat idle in the UCCL dispatch/combine and post-combine stream pools, which the default stream cannot reuse.
+Rank 4's NUMA node (local rank 0) filled first, because it also holds most of the node's page cache and `/dev/shm`.
+
+The [16-channel RCCL run](chonk-vpp4-overlap-p2p-nccl16ch-m0aa4b4f0546b-i910bfcf936d3/experiment.toml) repeats `777304` with `NCCL_MAX_NCHANNELS=16` and `NCCL_MAX_P2P_NCHANNELS=16`, set by the validator before the first communicator, and keeps the ALLOC log to measure the saving.
+Job `777489` passed all four updates and the validator checks: 471, 432, 385 and 384 s, with losses 12.6741, 12.6723, 11.8915 and 10.27562.
+The batched-P2P fit `775746` took 572, 619, 670 and 635 s with matching losses, so overlapped P2P is about 40% faster per steady-state update.
+RCCL device memory fell from 17.6 to 8.4 GiB on rank 0; seven 512 MiB inter-node pools kept their 64-channel size.
+Node memory stayed at 19 GiB available or more, but local rank 0's NUMA node still dropped to 0.1-0.5 GiB free on PP0 nodes and on nodes 13 and 15.
+This is one warm 4-update run; it does not establish long-run memory stability or throughput qualification.
+The [VPP2 overlapped-P2P run](chonk-vpp2-overlap-p2p-nccl16ch-m0aa4b4f0546b-i910bfcf936d3/experiment.toml) applies the same change to the VPP2 layout of job `775429`: overlapped P2P, lazy NCCL and the validator's 16-channel RCCL cap, with memory samples and stall capture, for four unprofiled updates.
+Compared with the batched VPP2 experiment, only `--eager-nccl-init` and `--no-overlap-p2p-communication` are removed.
+Job `777546` passed all four updates and the validator checks: 508, 377, 237 and 238 s, with losses 12.70497, 12.70310, 11.92197 and 10.30426.
+The batched VPP2 run `775429`, which was profiled, took 560, 402, 240 and 244 s with matching losses, so overlapped P2P now fits on VPP2 but changes the settled update time only slightly.
+VPP2 remains faster than VPP4 overlapped (about 238 s versus 385 s per settled update).
+The [profiled VPP2 overlapped run](chonk-vpp2-ovl-nccl16-rocprof-m0aa4b4f0546b-i910bfcf936d3/experiment.toml) matches the profiled batched run `775429` exactly, with the same ROCprof windows and ranks; only overlapped P2P, lazy NCCL and the validator's 16-channel RCCL cap differ.
+Job `777583` passed with valid traces: 481, 366, 243 and 239 s against 560, 402, 240 and 244 s for `775429`, with matching losses.
+In the profiled windows, GEMM kernel time is unchanged, while UCCL and most RCCL kernels run longer, so in steady state the overlap does not shorten a VPP2 update.
+The [GEMM tuning run](chonk-vpp2-ovl-gemm-tune-m0aa4b4f0546b-i910bfcf936d3/experiment.toml) repeats `777546` with ROCm TE's hipBLASLt tuning: the validator sets `TE_HIPBLASLT_TUNING_RUN_COUNT=3` and `TE_HIPBLASLT_TUNING_ALGO_COUNT=64`, and each rank saves its choices to `output/te-algos/rank-N.csv`.
+The image has no `hipblaslt-bench`, so TE's tuning stands in for hipBLASLt offline tuning; TE's timed calls write real output buffers, so only the CSVs are kept.
+Job `777618` passed: 569, 415, 245 and 241 s against 508, 377, 237 and 238 s untuned, with losses equal to the last digit, so tuning gave no speedup.
+Each rank tuned about 30 bf16 GEMM shapes (35 in all), and none kept hipBLASLt's default first candidate; ranks agreed on the winner for only 44% of shapes (median), so the candidates are nearly equal.
+TE tuning does not cover the FP8 expert GEMMs, which use a separate TE kernel.
+The [kernel-argument pool run](chonk-vpp2-ovl-kernarg12m-m0aa4b4f0546b-i910bfcf936d3/experiment.toml) repeats `777546` with `HSA_KERNARG_POOL_SIZE=12582912`, which Primus sets to avoid kernel-launch stalls; the validator sets it before HIP initializes and refuses to start otherwise.
+Job `777639` showed no speedup: 472, 363, 244 and 236 s.
+
+The [GEMM-tuned run](chonk-vpp2-ovl-tuned-m0aa4b4f0546b-i910bfcf936d3/experiment.toml) repeats `777546` with PyTorch TunableOp (torch GEMMs, including the chunked LM head) and TE hipBLASLt tuning over 1000 candidates (TE dense GEMMs), both set by the validator and saved per rank under `output/tunableop/` and `output/te-algos/`.
+Isolated benchmarks showed 549 to 207 ms per LM-head microbatch and 1.44x on TE's dense GEMMs; the FP8 expert kernel has no tuning and is unchanged.
+Job `777796` (unprofiled) was cancelled after 39 s in favour of the [profiled variant](chonk-vpp2-ovl-tuned-rocprof-m0aa4b4f0546b-i910bfcf936d3/experiment.toml), which matches profiled job `777583` and adds the same tuning.
+Job `777797` passed: 1411, 825, 221 and 233 s; the first two updates include tuning.
+In the rank-48 profile window the GEMM tuning cut the dense GEMM union from 2.71 to 1.24 s and the window from 8.79 to 6.43 s; the FP8 expert GEMMs (0.86 s) and EP-only waits (1.53 s) did not change.
+
+The [batched tuned-GEMM profile](chonk-vpp2-bat-tuned-rocprof-m0aa4b4f0546b-i910bfcf936d3/experiment.toml) repeats profiled batched job `775429` and loads the GEMM choices of job `777797` without tuning.
+The validator embeds both files, merged over the 64 ranks per GEMM problem, and gives each rank its own copy under `output/tuned-gemm/`.
+In the untuned profiles, batched P2P had EP-only waits of 0.61 s on the last stage against 1.53 s with overlapped P2P (GH200: 0.67 s), and a 7.0 s window against 8.8 s, but the same update times.
+This run tests whether tuned GEMMs with batched P2P give a shorter window, and whether a shorter window gives shorter updates.
+Job `777813` passed: 510, 384, 232 and 225 s, with losses matching `775429`.
+Updates 3 and 4 average 228 s, against 227 s for tuned overlapped job `777797` and 242 s for untuned batched job `775429`, so tuning saves about 6% with either P2P mode and batching adds nothing.
+Correction: this comparison mixes RCCL channel counts (`777813` default, `777797` 16 channels); with 16 channels, batched P2P took 166 s (`777817`, below).
+On rank 48 the tuned dense GEMMs dropped from 2.81 to 1.28 s, but EP-only waits rose from 0.61 to 1.39 s and RCCL-only time from 1.23 to 2.73 s; the 8-call window grew from 7.24 to 8.00 s.
+The last stage's waits follow the slowest peer: when its own compute gets faster, it waits longer.
+Rank 0 had about 1.7 s of kernels stretched beyond 5x their own median in this window (0.2 s in `775429`), so 8-call window times vary by about 1 s without matching update times.
+
+An interleaved-1F1B model, T = (m*v + p - 1) * t_call + T_opt with p = 4, v = 2 and m = 128, reproduces the GH200 update time (118.7 against 119.9 s); the pipeline bubble is 3/259 = 1.2% on both systems.
+AMD's time per combined-1F1B call is 1.94x GH200's: 1.57x from the compute of the slowest stage (PP3, 11 layers and the LM head) and 1.24x from more waiting for EP peers and pipeline neighbours.
+The [call-variation profile](chonk-vpp2-pp3-calls-rocprof-m0aa4b4f0546b-i910bfcf936d3/experiment.toml) repeats `777813` to find the source of that waiting.
+ROCprof traces every PP3 rank (the EP group of the slowest stage) and one rank of each other stage over 16 calls, with one ROCTx range per call.
+Every rank records per-call GPU (CUDA event) and host times and its received expert tokens, and local rank 0 of each node samples GPU power, clocks and temperatures.
+The validator caps RCCL at 16 channels for this run, because four profiled processes share each PP3 node's RAM.
+Job `777817` passed: 513, 345, 166 and 166 s, 28% faster than `777813` on the same nodes; the 16-channel RCCL cap is the only setting that differs.
+PP3 is now the clear bottleneck: its calls take 631 ms (median, all 16 ranks) against 425-444 ms on PP0-PP2, and 261 calls x 0.63 s fill the update.
+PP3 own compute per call is unchanged (447 ms against 460 ms), its exposed P2P wait fell from 342 ms to 0, and rank 0 own compute fell from 602 to 272 ms per call.
+This fits less memory pressure on PP0 (fewer RCCL buffers), which in `777813` slowed rank 0's kernels and made PP3 wait; memory was not sampled, so this is not confirmed.
+Within PP3 the slowest peer per call varies (ranks 63, 59, 57, 54, 53, 58) and exceeds the median by 45 ms; peers wait 141 ms per call in EP kernels.
+Per-call token counts were not recorded: this configuration dispatches through `fused_fp8_dispatch_fwd`, which the validator did not hook.
+GPU clocks were 1.66-1.70 GHz on PP3 nodes at 455-478 W, against 1.70-1.79 GHz at 395-445 W elsewhere.
+
+The [mem-bind run](chonk-vpp2-bat16-membind-m0aa4b4f0546b-i910bfcf936d3/experiment.toml) repeats `777817` unprofiled and is launched with `--mem-bind local`, which the validator requires.
+Slurm's `map_ldom` CPU binding alone leaves the kernel's default memory policy, which takes memory from other NUMA nodes once the local one is full.
+Memory samples, allocator records, per-call timing with expert tokens, NUMA maps per rank and GPU telemetry show whether strict binding changes speed or exhausts a NUMA node.
+Job `777822` passed: 498, 331, 152 and 152 s, with no out-of-memory failure; `777817` (profiled on 19 ranks, unbound) took 166 s, so the 14 s gain mixes binding and removed profiling.
+
+In TE's blockwise FP8 grouped GEMM (`te_kittens`), an output width that is not a multiple of 256 selects a 3-4x slower kernel variant: FC2 dgrad (width 1920) ran at about 135 TFLOPS against about 500 for the other expert GEMMs.
+On one MI300A, zero-padding that width to 2048 gave FC2 dgrad 3.30 -> 1.05 ms and FC2 wgrad 3.74 -> 1.54 ms at 4096 tokens per expert, with bit-identical results.
+Fork commit `804dfd1` (branch `experiment/amd-chonk-fc2-pad`, on `0aa4b4f`) does this in `resident_fp8.py`; its GPU unit test finds bit-identical outputs, input gradients and main gradients, and the resident qualification passes.
+The [padded run](chonk-vpp2-fc2pad-m804dfd1abd3c-i910bfcf936d3/experiment.toml) repeats `777822` on that commit; the new archive keys a new compiler cache, so the run starts cold.
+Job `777846` passed: 922, 542, 150 and 150 s (updates 1-2 compile with the cold cache), with losses matching `777822`, and published compiler-cache generation `8e09f47d5d9d0063d43223f9059fbb288d732f76259e3614b813f6707fae05e1`.
+Calls got 12-14 ms shorter on every stage (PP3 623 -> 611 ms), so the settled update gained 2 s instead of the 9 s estimated from isolated kernels; the expert GEMMs overlap other work in training.
+Every PP3 peer received the same number of expert tokens per call (max/mean 1.00), so expert load does not cause the peer waits.
+`--mem-bind local` gave the memory policy `prefer:0` in `numa_maps`, not a strict bind, so memory can still spill; NUMA node 0 of the PP0 nodes dropped to 0.8-2.8 GiB free, while PP1 and PP2 kept 11-28 GiB.
+The [profiled padded run](chonk-vpp2-fc2pad-calls-rocprof-m804dfd1abd3c-i910bfcf936d3/experiment.toml) repeats `777846` from its warm cache with the ROCprof setup of `777817` (every PP3 rank plus one rank per other stage, per-call ranges over 16 calls).
+Job `777860` passed: 515, 342, 161 and 161 s, against 166 s for the unpadded profiled run `777817`; losses match.
+No FP8 expert GEMM uses the slow kernel variant now, and the FP8 kernel time on rank 48 fell from 4.63 to 3.62 s per 16 calls.
+PP3 own compute per call fell from 447 to 426 ms, but PP3 peers now wait 171 ms per call in EP kernels instead of 141 ms, so most of the saving became EP waiting.
+The slowest PP3 peer exceeds the median by 39 ms per call and changes from call to call; own compute does not correlate with received tokens (0.03).
+On rank 48 the UCCL dispatch and combine kernels are active 257 ms per call, which makes the expert all-to-all the next largest item on PP3 after compute.
+
 The [reduced 24-layer dense-head fit probe](chonk-reduced24-native-fnuz-dense-fit-i910bfcf936d3/experiment.toml) keeps the original full batch and parallel degrees but uses the signed source before output chunking and FC1 replay.
 Job `760023` failed the startup GPU identity rendezvous before training; reduced-model fit was not tested.
 It is guarded against relaunch and cannot establish full Chonk fit.
