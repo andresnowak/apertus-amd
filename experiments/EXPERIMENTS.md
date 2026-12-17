@@ -733,6 +733,46 @@ Job `790184` completed seven finite, unskipped updates before Slurm reported two
 The [failure record and partial samples](../artifacts/investigations/chonk-async-p2p/UNBATCHED-789768.md#outcome) show 3.20% longer update time across updates 3–7 than `789768`, but no samples in the planned 11–26 window.
 The batched policy remains in place; the candidate did not qualify and was not retried.
 
+The [relaxed SSSGLU profile](chonk-vpp2-sssglu-relaxed-rocprof-m3016a2ed7ef5-i910bfcf936d3/experiment.toml) repeats the profiled padded run `777860` on Megatron commit `3016a2e`.
+That commit is `804dfd1` plus `sem="relaxed"` on the `grad_probs` atomic in `_sssglu_bwd_kernel`.
+With the default acquire-release order, the AMDGCN code has `buffer_wbl2 sc1` and `buffer_inv sc1` around each atomic, because each MI300A XCD has its own L2.
+On one MI300A (job `799228`, D = 1920), the kernel took 184 µs at 3,072 rows with the default order and 22 µs with relaxed order; a version without the atomic took 22 µs.
+In `777860`, rank 48 spent 25.2 ms per call in this kernel, against 2.5 ms on GH200 (`5530059`).
+The recipe uses the inputs of the cold `777846` reproduction: one `[environment]` table, the RCCL 16-channel cap and the `777797` GEMM tables in load-only mode.
+The ROCprof ranks, per-call ranges and per-call timers are the same as in `777860`.
+The new archive has no compiler cache, so the run compiles cold and publishes a generation after validation.
+Compare updates 3 and 4 and the per-call times with `777860` (161 s per update with ROCprof).
+
+```bash
+uv run --locked apertus run experiments/chonk-vpp2-sssglu-relaxed-rocprof-m3016a2ed7ef5-i910bfcf936d3 \
+  --site "$SITE" --checkout "$MEGATRON" --data-root "$DATA_ROOT" \
+  --submit --time 01:45:00 --reservation cscs --cache-mode cold
+```
+
+Job `799263` passed on the hosts of `789668`: 937, 552, 156.5 and 156.7 s, against 515, 342, 161 and 161 s for `777860`.
+Losses agree with `777860` to within 3e-5 (update 4: 10.30430 against 10.30429).
+On rank 48 in calls 33–40 of update 4, `_sssglu_bwd_kernel` took 3.0 ms per call, against 25.2 ms in `777860` and 2.5 ms on GH200.
+The pipeline span of update 4 went from 159.0 to 154.8 s, and the PP3 time inside calls from 156.3 to 152.5 s.
+In the same window, UCCL `notify_dispatch` and `cached_notify` on rank 48 grew by 49 ms per call, so part of the saving became EP wait.
+The run published generation `cfbe72a83b54ee0f695f6a296718e2101cf4728671fc41ee4968b0c1a6031eac`.
+Unlike `777860`, the recipe sets the flight-recorder and NCCL timing variables of the reproduction recipe.
+
+The [fused linear CE profile](chonk-vpp2-fused-lce-rocprof-mf83a9c204d28-i910bfcf936d3/experiment.toml) repeats `799263` on Megatron commit `f83a9c204d28`.
+That commit adds `swiss-ai/Megatron-LM-MoE` PR #137 (`MEGATRON_FUSED_LINEAR_CE=1`) on top of `3016a2e`, with 16k vocab-tiled FP32 `dW` accumulation on ROCm and an explicit `gradient_accumulation_fusion` guard so apex's lazy shim never JIT-builds.
+Compared with `799263`, the recipe drops `--lm-head-token-chunk-size 512` and sets `MEGATRON_FUSED_LINEAR_CE=1` and `FUSED_LINEAR_CE_CHUNK=4096`.
+On one MI300A at Chonk's head shape (`N=8192`, `H=3584`, `V=200064`), the tiled PR #137 path cut head time from 542.45 ms to 160.06 ms at 4.36 GiB incremental peak (against 4.06 GiB for `chunk512` and 8.26 GiB for stock PR #137 ROCm fallback).
+
+```bash
+uv run --locked apertus run experiments/chonk-vpp2-fused-lce-rocprof-mf83a9c204d28-i910bfcf936d3 \
+  --site "$SITE" --checkout "$MEGATRON" --data-root "$DATA_ROOT" \
+  --submit --time 01:45:00 --reservation cscs --cache-mode cold
+```
+
+Job `810552` passed on the same 16 hosts as `799263`: 910.4, 532.6, 144.9 and 145.2 s, against 937.3, 551.6, 156.5 and 156.7 s for `799263` (−11.5 s per update, +8.0% throughput from 1,674 to 1,807 tok/s/GPU).
+Losses match `799263` to within 3e-5 (update 4: 10.30428 against 10.30430, grad norm 2.171 against 2.171).
+Peak memory on PP3 rank 48 was 58,808 MB allocated / 62,692 MB reserved, against 58,256 / 62,514 MB in `799263` (+552 / +178 MB).
+The run published generation `480f55adbad0d8aeff3b0995c6b4ae783540c532c527b1620d1f147b4a84e030`.
+
 The [reduced 24-layer dense-head fit probe](chonk-reduced24-native-fnuz-dense-fit-i910bfcf936d3/experiment.toml) keeps the original full batch and parallel degrees but uses the signed source before output chunking and FC1 replay.
 Job `760023` failed the startup GPU identity rendezvous before training; reduced-model fit was not tested.
 It is guarded against relaunch and cannot establish full Chonk fit.

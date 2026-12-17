@@ -21,14 +21,17 @@ V = runpy.run_path(ROOT / "experiments/validation/chonk_fnuz_oom.py")
 
 
 def _snapshot(profile):
-    pins = V["FC2_PAD_SNAPSHOT"] if profile in V["FC2_PAD_PROFILES"] else V["UPDATE2_EAGER_SNAPSHOT"]
+    pins = (V["FUSED_LCE_SNAPSHOT"] if profile == V["VPP2_FUSED_LCE_ROCPROF"]
+            else V["RELAXED_SNAPSHOT"] if profile == V["VPP2_RELAXED_ROCPROF"]
+            else V["FC2_PAD_SNAPSHOT"] if profile in V["FC2_PAD_PROFILES"] else V["UPDATE2_EAGER_SNAPSHOT"])
     return dict(zip(("tree", "sha256", "manifest_sha256"), pins))
 
 
 def _cache_and_binding(profile):
     """Select each profile's cache mode, memory binding, and optional matched hosts."""
     generation = V["FC2_PAD_GENERATION"] if profile in V["FC2_PAD_PROFILES"] else V["UPDATE2_EAGER_GENERATION"]
-    options = (dict(cache_mode="cold") if profile in (V["VPP2_FC2_PAD"], V["VPP2_FC2_PAD_REPRO"])
+    options = (dict(cache_mode="cold") if profile in (V["VPP2_FC2_PAD"], V["VPP2_FC2_PAD_REPRO"],
+                                                    V["VPP2_RELAXED_ROCPROF"], V["VPP2_FUSED_LCE_ROCPROF"])
                else dict(cache_mode="warm", cache_generation=generation))
     if profile == V["VPP2_FC2_PAD_REPRO"]:
         options.update(nodelist=V["FC2_PAD_REPRO_HOSTS"], reservation="cscs", cpus_per_task=48,
@@ -807,6 +810,95 @@ def test_fc2_pad_reproduction_is_cold_and_does_not_use_the_legacy_cache():
     assert runtime.compiler_cache_descriptor(recreated, target) == descriptor
     with pytest.raises(ValueError, match="unexpected full-layout timing screen inputs"):
         V["timing_screen_profile"](dict(historical, source_snapshot=recreated["source_snapshot"]))
+
+
+def test_relaxed_rocprof_profiles_the_cold_relaxed_source():
+    def resolved(name):
+        settings = resolve(ROOT / "experiments" / name, site=ROOT / "config.toml", submit=True,
+                           time=V["PROFILE_TIME"], **_cache_and_binding(name))
+        return dict(settings, source_snapshot=_snapshot(name))
+
+    name = V["VPP2_RELAXED_ROCPROF"]
+    settings = resolved(name)
+    repro = resolved(V["VPP2_FC2_PAD_REPRO"])
+    profiled = resolved(V["VPP2_FC2_PAD_ROCPROF"])
+    # Only the source differs from the cold reproduction; the capture matches the warm padded profile (777860).
+    assert settings["args"] == repro["args"] == profiled["args"]
+    assert settings["environment"] == repro["environment"] and "execution_environment" not in settings
+    assert experiment_inputs.identity(settings) == experiment_inputs.identity(repro)
+    assert settings["source"] == dict(repro["source"], commit=V["RELAXED_SOURCE"])
+    assert settings["resources"] == profiled["resources"] and settings["resources"]["mem_bind"] == "local"
+    assert "launch_blocked" not in settings["procedure"]
+    require_launchable(settings)
+    assert settings["cache"]["mode"] == "cold" and "generation" not in settings["cache"]
+    for group in ("ROCPROF_PROFILES", "CALLS_ROCPROF_PROFILES", "CALL_TIMER_PROFILES", "MEM_BIND_PROFILES"):
+        assert name in V[group]
+    assert name not in (*V["STALL_CAPTURE_PROFILES"], *V["FC2_PAD_PROFILES"], *V["VPP2_FITS"])
+    assert V["profile_ranks"](name) == V["CALLS_PROFILE_RANKS"]
+    target = "gfx942:sramecc+:xnack-"
+    descriptor = runtime.compiler_cache_descriptor(settings, target)
+    assert descriptor["adapter"] == 4
+    assert cache.identity(descriptor) != cache.identity(runtime.compiler_cache_descriptor(repro, target))
+    assert V["timing_screen_profile"](settings)
+    for mutate, error in (
+        (lambda v: v.update(source_snapshot=_snapshot(V["VPP2_FC2_PAD"])), "full-layout timing screen inputs"),
+        (lambda v: v["source"].update(commit=V["FC2_PAD_SOURCE"]), "full-layout timing screen inputs"),
+        (lambda v: v["cache"].update(mode="warm", generation=V["FC2_PAD_GENERATION"]),
+         "full-layout timing screen inputs"),
+        (lambda v: v["environment"].update(NCCL_MAX_NCHANNELS="15"), "execution inputs"),
+        (lambda v: v["environment"].update(OMP_NUM_THREADS="19"), "full-layout timing screen inputs"),
+        (lambda v: v.update(execution_environment={}), "execution inputs"),
+        (lambda v: v["gemm_tuning"].update(tunableop={"sha256": "a" * 64}), "execution inputs"),
+    ):
+        changed = deepcopy(settings)
+        mutate(changed)
+        with pytest.raises(ValueError, match=error):
+            V["timing_screen_profile"](changed)
+
+
+def test_fused_lce_rocprof_profiles_the_cold_fused_lce_source():
+    def resolved(name):
+        settings = resolve(ROOT / "experiments" / name, site=ROOT / "config.toml", submit=True,
+                           time=V["PROFILE_TIME"], **_cache_and_binding(name))
+        return dict(settings, source_snapshot=_snapshot(name))
+
+    name = V["VPP2_FUSED_LCE_ROCPROF"]
+    settings = resolved(name)
+    relaxed = resolved(V["VPP2_RELAXED_ROCPROF"])
+    expected_args = list(relaxed["args"])
+    idx = expected_args.index(V["HEAD_FLAG"])
+    del expected_args[idx:idx + 2]
+    assert settings["args"] == expected_args
+    assert settings["environment"] == dict(
+        relaxed["environment"], MEGATRON_FUSED_LINEAR_CE="1", FUSED_LINEAR_CE_CHUNK="4096"
+    )
+    assert "execution_environment" not in settings
+    assert experiment_inputs.identity(settings) == experiment_inputs.identity(relaxed)
+    assert settings["source"] == dict(relaxed["source"], commit=V["FUSED_LCE_SOURCE"])
+    assert settings["resources"] == relaxed["resources"] and settings["resources"]["mem_bind"] == "local"
+    assert "launch_blocked" not in settings["procedure"]
+    require_launchable(settings)
+    assert settings["cache"]["mode"] == "cold" and "generation" not in settings["cache"]
+    for group in ("ROCPROF_PROFILES", "CALLS_ROCPROF_PROFILES", "CALL_TIMER_PROFILES", "MEM_BIND_PROFILES"):
+        assert name in V[group]
+    assert name not in (*V["STALL_CAPTURE_PROFILES"], *V["FC2_PAD_PROFILES"], *V["VPP2_FITS"])
+    assert V["profile_ranks"](name) == V["CALLS_PROFILE_RANKS"]
+    target = "gfx942:sramecc+:xnack-"
+    descriptor = runtime.compiler_cache_descriptor(settings, target)
+    assert descriptor["adapter"] == 4
+    assert cache.identity(descriptor) != cache.identity(runtime.compiler_cache_descriptor(relaxed, target))
+    assert V["timing_screen_profile"](settings)
+    for mutate, error in (
+        (lambda v: v.update(source_snapshot=_snapshot(V["VPP2_RELAXED_ROCPROF"])), "full-layout timing screen inputs"),
+        (lambda v: v["source"].update(commit=V["RELAXED_SOURCE"]), "full-layout timing screen inputs"),
+        (lambda v: v["args"].extend([V["HEAD_FLAG"], "512"]), "fused linear CE requires omitting"),
+        (lambda v: v["environment"].update(FUSED_LINEAR_CE_CHUNK="2048"), "full-layout timing screen inputs"),
+        (lambda v: v["environment"].update(NCCL_MAX_NCHANNELS="15"), "execution inputs"),
+    ):
+        changed = deepcopy(settings)
+        mutate(changed)
+        with pytest.raises(ValueError, match=error):
+            V["timing_screen_profile"](changed)
 
 
 @pytest.mark.parametrize(("section", "key", "value", "error"), [

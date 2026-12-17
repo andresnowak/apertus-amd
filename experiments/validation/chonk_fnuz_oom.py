@@ -138,8 +138,28 @@ FC2_PAD_PAYLOAD = "61d4c244047923488b17cc45f067598b3873f92162c5a0ea2f5d1db23c107
 # Job 777846 profiled like VPP2_CALLS_ROCPROF (every PP3 rank plus one per other stage, per-call ROCTx ranges),
 # starting from the warm padded-source cache.
 VPP2_FC2_PAD_ROCPROF = "chonk-vpp2-fc2pad-calls-rocprof-m804dfd1abd3c-i910bfcf936d3"
+# VPP2_FC2_PAD_ROCPROF on fork commit 3016a2e: 804dfd1 plus sem="relaxed" on the SSSGLU backward grad_probs atomic.
+# The default acq_rel ordering adds an L2 writeback and invalidate per program on gfx942; the kernel was 7-12x slower
+# on one MI300A (job 799228). It uses the VPP2_FC2_PAD_REPRO recipe inputs and compiles a new archive cold.
+VPP2_RELAXED_ROCPROF = "chonk-vpp2-sssglu-relaxed-rocprof-m3016a2ed7ef5-i910bfcf936d3"
+RELAXED_SOURCE = "3016a2ed7ef5b197605140c80ee423d8a5b79fe2"
+RELAXED_SNAPSHOT = (
+    "2ab3f0a763bd6c13b739a654645e842d57083319",
+    "9410e6520268f58ec61a84447fee5716905754ec57b9d765ac76cbfe46de7649",
+    "b00f8e027246b0e47c5e82bf941ca480c1c9a0b549236a9267988e6823d4cb40",
+)
+# VPP2_RELAXED_ROCPROF on fork commit f83a9c204d28: 3016a2e plus PR #137 fused linear CE with 16k vocab-tiled ROCm wgrad.
+# Drops --lm-head-token-chunk-size 512 and enables MEGATRON_FUSED_LINEAR_CE=1 (FUSED_LINEAR_CE_CHUNK=4096).
+VPP2_FUSED_LCE_ROCPROF = "chonk-vpp2-fused-lce-rocprof-mf83a9c204d28-i910bfcf936d3"
+FUSED_LCE_SOURCE = "f83a9c204d289aeb46110ec5286972b83ec001e7"
+FUSED_LCE_SNAPSHOT = (
+    "8482d0d7ccb6110f5ac9513940c6cbec055d3cc7",
+    "411cfbc9b09f13df43dedd82901e227bd1bc43937ef8391246e18e7f8675738f",
+    "7a5b670181ddf0c80ccd109eb9fb863c135c3adf9835aade8e3de231b182bf2d",
+)
+FUSED_LCE_ENV = "4bd2269bf0b8eec4bfd40c00fdb414648e4cfb2911f35fb52cd0f4088785ff73"
 FC2_PAD_PROFILES = (VPP2_FC2_PAD, VPP2_FC2_PAD_ROCPROF, VPP2_FC2_PAD_REPRO)
-MEM_BIND_PROFILES = (VPP2_MEMBIND, *FC2_PAD_PROFILES)
+MEM_BIND_PROFILES = (VPP2_MEMBIND, *FC2_PAD_PROFILES, VPP2_RELAXED_ROCPROF, VPP2_FUSED_LCE_ROCPROF)
 VPP2_FITS = (VPP2_OVERLAP_NCCL16, VPP2_GEMM_TUNE, VPP2_KERNARG, VPP2_TUNED, VPP2_MEMBIND, VPP2_FC2_PAD,
              VPP2_FC2_PAD_REPRO)
 # Profiled match of BATCHED_P2P_ROCPROF (job 775429): only overlapped P2P, lazy NCCL and the RCCL cap differ.
@@ -156,9 +176,10 @@ VPP2_CALLS_ROCPROF = "chonk-vpp2-pp3-calls-rocprof-m0aa4b4f0546b-i910bfcf936d3"
 LOADED_TUNING_PROFILES = (VPP2_BATCHED_TUNED_ROCPROF, VPP2_CALLS_ROCPROF, *MEM_BIND_PROFILES)
 CALL_TIMER_PROFILES = (VPP2_CALLS_ROCPROF, *MEM_BIND_PROFILES)
 ROCPROF_PROFILES = (EAGER_ROCPROF, BATCHED_P2P_ROCPROF, VPP4_ROCPROF, VPP2_OVERLAP_ROCPROF, VPP2_TUNED_ROCPROF,
-                    VPP2_BATCHED_TUNED_ROCPROF, VPP2_CALLS_ROCPROF, VPP2_FC2_PAD_ROCPROF)
+                    VPP2_BATCHED_TUNED_ROCPROF, VPP2_CALLS_ROCPROF, VPP2_FC2_PAD_ROCPROF, VPP2_RELAXED_ROCPROF,
+                    VPP2_FUSED_LCE_ROCPROF)
 # ROCprof on every PP3 rank plus one per other stage, with per-call ranges over CALLS_PROFILE_CALLS calls.
-CALLS_ROCPROF_PROFILES = (VPP2_CALLS_ROCPROF, VPP2_FC2_PAD_ROCPROF)
+CALLS_ROCPROF_PROFILES = (VPP2_CALLS_ROCPROF, VPP2_FC2_PAD_ROCPROF, VPP2_RELAXED_ROCPROF, VPP2_FUSED_LCE_ROCPROF)
 VPP4_FITS = (VPP4_FIT, VPP4_OVERLAP_FIT, VPP4_OVERLAP_WS, VPP4_OVERLAP_STALL, VPP4_OVERLAP_RELIEF,
              VPP4_OVERLAP_OWNERS, VPP4_OVERLAP_NCCL16)
 VPP4_PROFILES = (*VPP4_FITS, VPP4_ROCPROF)
@@ -4446,14 +4467,19 @@ def timing_screen_profile(frozen):
              else 1 if seed else 4 if name in (*VPP4_FITS, *VPP2_FITS) else 2 if diagnostic else TIMING_SCREEN_STEPS)
     padded_source = name in FC2_PAD_PROFILES
     repro_777846 = name == VPP2_FC2_PAD_REPRO
-    cold_layout = name in (VPP2_FC2_PAD, VPP2_FC2_PAD_REPRO)
+    relaxed = name == VPP2_RELAXED_ROCPROF
+    fused_lce = name == VPP2_FUSED_LCE_ROCPROF
+    repro_inputs = repro_777846 or relaxed or fused_lce  # single [environment] and the reproduction's GEMM tables
+    cold_layout = name in (VPP2_FC2_PAD, VPP2_FC2_PAD_REPRO, VPP2_RELAXED_ROCPROF, VPP2_FUSED_LCE_ROCPROF)
     warm = ((layout_probe and not cold_layout) or performance or name == TIMING_CACHE_WARM
             or (diagnostic and not seed and name != UPDATE2_EAGER_COLD))
     mode = "warm" if warm else "cold"
     kind = "probe" if name in (TIMING_SCREEN, UPDATE2_EAGER_COLD) else "cache_probe"
     generation = frozen["cache"].get("generation")
-    source_commit = FC2_PAD_SOURCE if padded_source else UPDATE2_EAGER_SOURCE if eager else POST_COMBINE_SOURCE
-    snapshot = (FC2_PAD_SNAPSHOT if padded_source else UPDATE2_EAGER_SNAPSHOT if eager
+    source_commit = (FUSED_LCE_SOURCE if fused_lce else RELAXED_SOURCE if relaxed
+                     else FC2_PAD_SOURCE if padded_source else UPDATE2_EAGER_SOURCE if eager else POST_COMBINE_SOURCE)
+    snapshot = (FUSED_LCE_SNAPSHOT if fused_lce else RELAXED_SNAPSHOT if relaxed
+                else FC2_PAD_SNAPSHOT if padded_source else UPDATE2_EAGER_SNAPSHOT if eager
                 else (POST_COMBINE_TREE, POST_COMBINE_ARCHIVE, POST_COMBINE_MANIFEST))
     snapshots = (snapshot, (*snapshot[:2], FC2_PAD_REPRO_MANIFEST)) if repro_777846 else (snapshot,)
     resources = {TIMING_SCREEN_RESOURCES}
@@ -4503,6 +4529,12 @@ def timing_screen_profile(frozen):
             raise ValueError("FC1-off performance requires no FC1 replay and unchanged post-combine replay")
         # Verify the exact one-flag difference against the canonical training argv.
         args.insert(args.index(POST_COMBINE_FLAG), REPLAY_FLAG)
+    if fused_lce:
+        if HEAD_FLAG in args or args.count(REPLAY_FLAG) != 1:
+            raise ValueError("fused linear CE requires omitting --lm-head-token-chunk-size")
+        # Verify the exact one-option difference against the canonical training argv.
+        idx = args.index(REPLAY_FLAG)
+        args[idx:idx] = [HEAD_FLAG, "512"]
     if args.count("--train-iters") != 1 or option(args, "--train-iters") != str(steps):
         raise ValueError("unexpected timing screen update count")
     args[args.index("--train-iters") + 1] = "1"
@@ -4521,13 +4553,13 @@ def timing_screen_profile(frozen):
     if diagnostic:
         expected.update(memory_telemetry=True, scratch_telemetry=True)
     legacy_pin = HISTORICAL_EXECUTION_PINS.get(name)
-    pin = FC2_PAD_REPRO_EXECUTION_PIN if repro_777846 else legacy_pin
-    if (repro_777846 and "execution_environment" in frozen) or frozen.get("legacy_cache_inputs_sha256") != legacy_pin or (
+    pin = FC2_PAD_REPRO_EXECUTION_PIN if repro_inputs else legacy_pin
+    if (repro_inputs and "execution_environment" in frozen) or frozen.get("legacy_cache_inputs_sha256") != legacy_pin or (
         experiment_inputs.identity_digest(frozen) != pin if pin is not None
         else bool(frozen.get("execution_environment") or frozen.get("gemm_tuning"))
     ):
         raise ValueError("unexpected timing screen execution inputs")
-    environment_digest = FC2_PAD_REPRO_ENV if repro_777846 else TIMING_SCREEN_ENV
+    environment_digest = FUSED_LCE_ENV if fused_lce else FC2_PAD_REPRO_ENV if repro_inputs else TIMING_SCREEN_ENV
     if (digest(args) != POST_COMBINE_ARGS or digest(frozen["environment"]) != environment_digest
             or (not layout_probe and digest(launch_resources) not in resources)
             or frozen["source"]["commit"] != source_commit
@@ -5425,7 +5457,7 @@ def run_timing_screen(output, source, entrypoint, argv, frozen):
     eager = frozen["experiment"] in (*WARM_LAYOUT_PROFILES, *EAGER_TRAINING_PROFILES)
     manifest = (FC2_PAD_SNAPSHOT[2] if frozen["experiment"] in FC2_PAD_PROFILES
                 else UPDATE2_EAGER_SNAPSHOT[2] if eager else POST_COMBINE_MANIFEST)
-    if frozen["experiment"] in (VPP2_FC2_PAD_REPRO, *FC2_QUIET_PROFILES):
+    if frozen["experiment"] in (VPP2_FC2_PAD_REPRO, VPP2_RELAXED_ROCPROF, VPP2_FUSED_LCE_ROCPROF, *FC2_QUIET_PROFILES):
         manifest = frozen["source_snapshot"]["manifest_sha256"]  # timing_screen_profile pinned this value.
     rank = int(os.environ["RANK"])
     execution_env = experiment_inputs.declared_execution_environment(frozen) | experiment_inputs.gemm_environment(
@@ -5639,6 +5671,12 @@ def check_timing_screen(run):
                  " cold compiler cache; not throughput qualification")
     elif frozen["experiment"] == VPP2_FC2_PAD_REPRO:
         scope = f"{steps}-update cold reproduction of 777846 with forced random routing; not throughput qualification"
+    elif frozen["experiment"] == VPP2_RELAXED_ROCPROF:
+        scope = (f"{steps}-update profiled VPP2 run on fork commit 3016a2e (relaxed SSSGLU backward atomic), cold"
+                 " compiler cache; compare with 777860; not throughput qualification")
+    elif frozen["experiment"] == VPP2_FUSED_LCE_ROCPROF:
+        scope = (f"{steps}-update profiled VPP2 run on fork commit f83a9c204d28 (PR #137 fused linear CE + 16k"
+                 " vocab-tiled ROCm wgrad), cold compiler cache; compare with 799263; not throughput qualification")
     elif frozen["experiment"] == VPP2_MEMBIND:
         scope = (f"{steps}-update VPP2 batched-P2P run (RCCL 16 channels, loaded GEMM choices) with srun"
                  " --mem-bind=local, memory samples and per-call timing; not throughput qualification")
