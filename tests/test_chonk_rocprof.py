@@ -21,7 +21,8 @@ V = runpy.run_path(ROOT / "experiments/validation/chonk_fnuz_oom.py")
 
 
 def _snapshot(profile):
-    pins = (V["FUSED_LCE_SNAPSHOT"] if profile == V["VPP2_FUSED_LCE_ROCPROF"]
+    pins = (V["FUSED_LCE_NOPAD_SNAPSHOT"] if profile == V["VPP2_FUSED_LCE_NOPAD_XCD6"]
+            else V["FUSED_LCE_SNAPSHOT"] if profile in (V["VPP2_FUSED_LCE_ROCPROF"], V["VPP2_FUSED_LCE_XCD6_ROCPROF"])
             else V["RELAXED_SNAPSHOT"] if profile == V["VPP2_RELAXED_ROCPROF"]
             else V["FC2_PAD_SNAPSHOT"] if profile in V["FC2_PAD_PROFILES"] else V["UPDATE2_EAGER_SNAPSHOT"])
     return dict(zip(("tree", "sha256", "manifest_sha256"), pins))
@@ -31,7 +32,8 @@ def _cache_and_binding(profile):
     """Select each profile's cache mode, memory binding, and optional matched hosts."""
     generation = V["FC2_PAD_GENERATION"] if profile in V["FC2_PAD_PROFILES"] else V["UPDATE2_EAGER_GENERATION"]
     options = (dict(cache_mode="cold") if profile in (V["VPP2_FC2_PAD"], V["VPP2_FC2_PAD_REPRO"],
-                                                    V["VPP2_RELAXED_ROCPROF"], V["VPP2_FUSED_LCE_ROCPROF"])
+                                                    V["VPP2_RELAXED_ROCPROF"], V["VPP2_FUSED_LCE_ROCPROF"],
+                                                    V["VPP2_FUSED_LCE_XCD6_ROCPROF"], V["VPP2_FUSED_LCE_NOPAD_XCD6"])
                else dict(cache_mode="warm", cache_generation=generation))
     if profile == V["VPP2_FC2_PAD_REPRO"]:
         options.update(nodelist=V["FC2_PAD_REPRO_HOSTS"], reservation="cscs", cpus_per_task=48,
@@ -896,6 +898,50 @@ def test_fused_lce_rocprof_profiles_the_cold_fused_lce_source():
         (lambda v: v["environment"].update(NCCL_MAX_NCHANNELS="15"), "execution inputs"),
     ):
         changed = deepcopy(settings)
+        mutate(changed)
+        with pytest.raises(ValueError, match=error):
+            V["timing_screen_profile"](changed)
+
+
+def test_lce_xcd6_and_nopad_profiles_pin_preload_and_source():
+    def resolved(name):
+        settings = resolve(ROOT / "experiments" / name, site=ROOT / "config.toml", submit=True,
+                           time=V["PROFILE_TIME"], **_cache_and_binding(name))
+        return dict(settings, source_snapshot=_snapshot(name))
+
+    fused = resolved(V["VPP2_FUSED_LCE_ROCPROF"])
+    xcd6 = resolved(V["VPP2_FUSED_LCE_XCD6_ROCPROF"])
+    nopad = resolved(V["VPP2_FUSED_LCE_NOPAD_XCD6"])
+
+    expected_env = dict(
+        fused["environment"],
+        LD_PRELOAD="/apertus/cache/kittens-override/libkittens_cdna3_dc376f1.so",
+        TE_KITTENS_PRELOAD_LOG="1",
+    )
+    assert xcd6["args"] == fused["args"]
+    assert xcd6["source"] == fused["source"]
+    assert xcd6["environment"] == expected_env
+    assert xcd6["cache"]["mode"] == "cold" and "generation" not in xcd6["cache"]
+    assert V["VPP2_FUSED_LCE_XCD6_ROCPROF"] in V["ROCPROF_PROFILES"]
+    assert V["VPP2_FUSED_LCE_XCD6_ROCPROF"] in V["CALLS_ROCPROF_PROFILES"]
+    require_launchable(xcd6)
+    assert V["timing_screen_profile"](xcd6)
+
+    assert nopad["args"] == fused["args"]
+    assert nopad["source"] == dict(fused["source"], commit=V["FUSED_LCE_NOPAD_SOURCE"])
+    assert nopad["environment"] == expected_env
+    assert nopad["cache"]["mode"] == "cold" and "generation" not in nopad["cache"]
+    assert V["VPP2_FUSED_LCE_NOPAD_XCD6"] in V["VPP2_FITS"]
+    assert V["VPP2_FUSED_LCE_NOPAD_XCD6"] not in V["ROCPROF_PROFILES"]
+    require_launchable(nopad)
+    assert V["timing_screen_profile"](nopad)
+
+    for mutate, error in (
+        (lambda v: v["environment"].pop("LD_PRELOAD"), "full-layout timing screen inputs"),
+        (lambda v: v["source"].update(commit=V["FUSED_LCE_SOURCE"]), "full-layout timing screen inputs"),
+        (lambda v: v["cache"].update(mode="warm", generation="a" * 64), "full-layout timing screen inputs"),
+    ):
+        changed = deepcopy(nopad)
         mutate(changed)
         with pytest.raises(ValueError, match=error):
             V["timing_screen_profile"](changed)

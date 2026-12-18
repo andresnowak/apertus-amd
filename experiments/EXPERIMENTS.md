@@ -773,6 +773,48 @@ Losses match `799263` to within 3e-5 (update 4: 10.30428 against 10.30430, grad 
 Peak memory on PP3 rank 48 was 58,808 MB allocated / 62,692 MB reserved, against 58,256 / 62,514 MB in `799263` (+552 / +178 MB).
 The run published generation `480f55adbad0d8aeff3b0995c6b4ae783540c532c527b1620d1f147b4a84e030`.
 
+The [patched TE CDNA3 XCD-6 profile](chonk-vpp2-lce-xcd6-rocprof-mf83a9c204d28-i910bfcf936d3/experiment.toml) repeats `810552` on the same Megatron commit (`f83a9c204d28`) while preloading `libkittens_cdna3_dc376f1.so` (SHA-256 `9f7977f6ccb1215f182cd624f8f0d7dcf07f05db9e5d25dbcfbed807203378a4`).
+That `LD_PRELOAD` library overrides TE's `cdna3_blockwise_fp8_gemm.cpp` HipKittens kernels with two fixes (commit `dc376f1`): auto-detecting `num_xcds = cu_count / 38` (6 on MI300A against the hardcoded 8 for MI300X) so workgroup swizzling aligns with physical XCDs, and templating `micro_tk<BLOCK_M, BLOCK_N>` with an aligned `128x128` fast path when `N` is a multiple of 128 but not 256 (eliminating partial-`N` VGPR spills on `N=1920`).
+On one MI300A, single-GPU PyTorch+TE `GroupedLinear` verification matched stock TE bit-for-bit (`0.000e+00` max diff on all forward and backward outputs) and cut MoE grouped GEMM time by `1.39x`.
+On standalone 4-stream 16-expert MI300A benchmarks at Chonk shapes (`LAT=1792`, `FFN=1920`, job `810873`), `dc376f1` raised aggregate FP8 throughput from 322 to 503 TFLOPS (+181 TFLOPS, `1.56x`) at 4,096 tokens/expert and from 292 to 423 TFLOPS (+131 TFLOPS, `1.45x`) at 2,048 tokens/expert.
+
+| Kernel (`T=4096` / `T=2048`) | Stock TE (`xcd=8`, `128x256`) | `+ num_xcds=6` (`128x256`) | Patched `dc376f1` (`xcd=6` + auto `128x128`) | Gain vs stock (`T=4096`) |
+| --- | ---: | ---: | ---: | ---: |
+| `fc1_fwd` (`N=3840`, `K=1792`) | 558 / 514 TF | 581 / 543 TF | 579 / 548 TF | +21 TF (+3.8%) |
+| `fc2_fwd` (`N=1792`, `K=1920`) | 537 / 508 TF | 567 / 521 TF | 572 / 516 TF | +35 TF (+6.5%) |
+| `fc2_dgrad` (`N=1920`, `K=1792`) | 143 / 140 TF (57 spills) | 148 / 147 TF | 437 / 396 TF (0 spills) | +294 TF (3.06x) |
+| `fc1_dgrad` (`N=1792`, `K=3840`) | 609 / 555 TF | 645 / 568 TF | 650 / 578 TF | +41 TF (+6.7%) |
+| `fc1_wgrad` (`N=1792`, `M=3840`) | 404 / 312 TF | 441 / 322 TF | 444 / 324 TF | +40 TF (+9.9%) |
+| `fc2_wgrad` (`N=1920`, `M=1792`) | 137 / 128 TF (48 spills) | 142 / 132 TF | 356 / 285 TF (0 spills) | +219 TF (2.60x) |
+| **Aggregate (6 MoE GEMMs)** | **322 / 292 TF** | **338 / 303 TF** | **503 / 423 TF** | **+181 TF (1.56x)** |
+
+Because Megatron commit `f83a9c204d28` still pads FC2 from 1920 to 2048 in Python, this profiled run isolates the `num_xcds=6` fix on `micro_tk<128, 256>`.
+
+```bash
+uv run --locked apertus run experiments/chonk-vpp2-lce-xcd6-rocprof-mf83a9c204d28-i910bfcf936d3 \
+  --site "$SITE" --checkout "$MEGATRON" --data-root "$DATA_ROOT" \
+  --submit --time 01:45:00 --reservation cscs --cache-mode cold
+```
+
+Job `810882` passed on the same 16 hosts as `810552`: 909.1, 530.3, 142.2 and 142.4 s, against 910.4, 532.6, 144.9 and 145.2 s for `810552` (−2.8 s per update, +2.0% throughput).
+Update 4 loss and grad norm matched `810552` bit-for-bit (`10.30428` and `2.171`).
+On PP3 rank 48 across the profiled windows, `micro_tk` time dropped from 7,174.9 to 6,756.9 ms (−418.0 ms, +6.2%).
+The run published generation `b31c4857be71830b31061ed8f415d876ac474bf99ea35e31158453a956a4d5f7`.
+
+The [unprofiled unpadded-FC2 XCD-6 run](chonk-vpp2-lce-nopad-xcd6-m1a0d217a083a-i910bfcf936d3/experiment.toml) reverts Megatron's Python FC2 `1920 -> 2048` padding hack (`804dfd1ab`) on top of `f83a9c204d28` (Megatron commit `1a0d217a083a`, branch `experiment/amd-chonk-fused-lce-nopad`), keeps the same `libkittens_cdna3_dc376f1.so` preload so `fc2_dgrad` and `fc2_wgrad` execute on the zero-spill `128x128` tile without +6.7% wasted FLOPs or temporary padding copies, and removes ROCprof overhead.
+
+```bash
+uv run --locked apertus run experiments/chonk-vpp2-lce-nopad-xcd6-m1a0d217a083a-i910bfcf936d3 \
+  --site "$SITE" --checkout "$MEGATRON" --data-root "$DATA_ROOT" \
+  --submit --time 01:45:00 --reservation cscs --cache-mode cold
+```
+
+Job `810922` passed on the same 16 hosts as `810882`: 893.2, 517.9, 130.69 and 130.50 s (`2,008.7 tok/s/GPU`, `95.2 TFLOP/s/GPU`).
+That cuts 19.5 s per update (−13.0%) from the unprofiled padded baseline `777846` (`~150 s`) and brings Beverin MI300A within 8.8% (10.6 s) of the 64-GPU GH200 Daint reference `5530059` (`119.9 s`).
+Update 4 loss and grad norm matched `810552` and `810882` bit-for-bit (`10.30428` and `2.171`), with zero skipped or NaN updates.
+Peak memory was 67,404 MB allocated / 70,870 MB reserved on PP0 rank 0 and 58,769 MB allocated / 62,616 MB reserved on PP3 rank 48.
+The run published generation `6572730959d2ebbbfbe9e815eb01bb3693ca0a96b2ea39c1907660f19bba0271`.
+
 The [reduced 24-layer dense-head fit probe](chonk-reduced24-native-fnuz-dense-fit-i910bfcf936d3/experiment.toml) keeps the original full batch and parallel degrees but uses the signed source before output chunking and FC1 replay.
 Job `760023` failed the startup GPU identity rendezvous before training; reduced-model fit was not tested.
 It is guarded against relaunch and cannot establish full Chonk fit.
