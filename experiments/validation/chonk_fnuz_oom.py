@@ -98,9 +98,31 @@ CE_STATS_SEED = "chonk-vpp2-ep24-ce-stats-seed-primus268"
 CE_STATS_TIMING = "chonk-vpp2-ep24-ce-stats-warm26-primus268"
 WGRAD_SEED = "chonk-vpp2-ep24-fused-wgrad-seed-primus268"
 WGRAD_TIMING = "chonk-vpp2-ep24-fused-wgrad-warm26-primus268"
+COMBINED_PR138_SEED = "chonk-vpp2-combined-pr138-55556664-mlprecomp-primus268"
+COMBINED_PR138_TIMING = "chonk-vpp2-combined-pr138-55556664-mlprecomp-warm26-primus268"
+COMBINED_PR138_PROFILES = (COMBINED_PR138_SEED, COMBINED_PR138_TIMING)
+COMBINED_PR138_LAYOUT = "Ettttt|ttttt|ttttt|ttttt|tttttt|tttttt|tttttt|ttttL"
+COMBINED_10101210_LAYOUT = "Etttt|tttt|ttttt|ttttt|tttttt|tttttt|ttttttt|tttttL"
+COMBINED_PR138_FLAGS = (
+    "--fused-linear-cross-entropy",
+    "--fused-linear-cross-entropy-chunk-size", "4096",
+    "--fused-linear-cross-entropy-mode", "forward",
+    "--layer-wise-param-layout", "compact",
+)
+COMBINED_PR138_SOURCE = "22db10c85a5e61e251753598680704020be52ac4"
+COMBINED_PR138_SNAPSHOT = (
+    "2dfe3416868d37f33c89da36902d2980e81325d2",
+    "6e44c3a99f26cd8b8b7e4e1d6dc5ff70ddee6826b03c771ec7835d4f9e18c623",
+    "b42d848445e0c09ae06da868b7344192d41687e6f7b7bd913d0b39999ef34b4c",
+)
+COMBINED_PR138_WARM_PIN = (
+    "6b5e738a6638aa338444a9f554f3b3a27ff91334dd2a63ee971eaa29eeb08109",
+    "09b34e19747ee18a79e1e4c5f574e1a3ec53cca5459034697ed3df9312fe92c1",
+)
+COMBINED_PR138_ENV = "bb28a237cbafa61e0c39bc5e2186b218d53a0fd395a2ee920a6f8e0e24273cec"
 WGRAD_PROFILES = (WGRAD_SEED, WGRAD_TIMING)
-CE_STATS_SEEDS = (CE_STATS_SEED, WGRAD_SEED)
-CE_STATS_PROFILES = (CE_STATS_SEED, CE_STATS_TIMING, *WGRAD_PROFILES)
+CE_STATS_SEEDS = (CE_STATS_SEED, WGRAD_SEED, COMBINED_PR138_SEED)
+CE_STATS_PROFILES = (CE_STATS_SEED, CE_STATS_TIMING, *WGRAD_PROFILES, *COMBINED_PR138_PROFILES)
 WGRAD_SOURCE_PIN = (
     "febe20685c799f38a82fe4487962366f51282f02",
     "92026297d7cf9443cd64dbc2fd90473177d7c810",
@@ -223,7 +245,7 @@ VPP2_BATCHED_TUNED_ROCPROF = "chonk-vpp2-bat-tuned-rocprof-m0aa4b4f0546b-i910bfc
 # profiled processes share each PP3 node's RAM.
 VPP2_CALLS_ROCPROF = "chonk-vpp2-pp3-calls-rocprof-m0aa4b4f0546b-i910bfcf936d3"
 LOADED_TUNING_PROFILES = (VPP2_BATCHED_TUNED_ROCPROF, VPP2_CALLS_ROCPROF, *MEM_BIND_PROFILES)
-CALL_TIMER_PROFILES = (VPP2_CALLS_ROCPROF, *MEM_BIND_PROFILES)
+CALL_TIMER_PROFILES = (VPP2_CALLS_ROCPROF, *MEM_BIND_PROFILES, COMBINED_PR138_SEED)
 ROCPROF_PROFILES = (EAGER_ROCPROF, BATCHED_P2P_ROCPROF, VPP4_ROCPROF, VPP2_OVERLAP_ROCPROF, VPP2_TUNED_ROCPROF,
                     VPP2_BATCHED_TUNED_ROCPROF, VPP2_CALLS_ROCPROF, VPP2_FC2_PAD_ROCPROF, FC2_PRIMUS_STAGE_EP)
 # ROCprof on every PP3 rank plus one per other stage, with per-call ranges over CALLS_PROFILE_CALLS calls.
@@ -939,7 +961,7 @@ def verify_ck_prewarm_inputs(settings, rank, env):
     ck_image_ok = (fc2_quiet_performance_profile(settings) if name in (FC2_IMAGE_PARITY, *FC2_PRIMUS_PROFILES)
                    else settings["image"]["sha256"] == CK_IMAGE)
     if (not ck_image_ok
-            or (name not in WARM_LAYOUT_PROFILES and not settings.get("registry_image_path"))
+            or (name not in (*WARM_LAYOUT_PROFILES, *COMBINED_PR138_PROFILES) and not settings.get("registry_image_path"))
             or settings["scratch_root"] != scratch
             or (settings["cache"]["mode"] != "cold" and not timing_screen_profile(settings))
             or settings["procedure"]["timeout"] != timing_child_timeout(name)
@@ -971,7 +993,8 @@ def prewarm_ck(output, rank, emit):
         emit("ck_prewarm_build_exit", **record)
     handoffs = wait(ready, session, timeout)
     verify_ck_handoffs(handoffs)
-    if settings["experiment"] in (FC2_UNBATCHED, *FC2_COLD_SCREENS, FC2_PRIMUS_PERF, *FC2_PRIMUS_FORCED_PROFILES):
+    if (settings["experiment"] in (FC2_UNBATCHED, *FC2_COLD_SCREENS, FC2_PRIMUS_PERF, *FC2_PRIMUS_FORCED_PROFILES)
+            and settings["experiment"] not in COMBINED_PR138_PROFILES):
         # The ordered node receipts from job 789768 and block placement pin each PP rank's host.
         if [row["hostname"].split(".", 1)[0] for row in handoffs] != FC2_PAD_REPRO_HOSTS.split(","):
             raise ValueError("P2P screen rank placement differs from job 789768")
@@ -4489,7 +4512,29 @@ def fc2_quiet_performance_profile(frozen):
     seed = name in (FC2_PRIMUS_SEED, *CE_STATS_SEEDS)
     cold = stream_wait or image_parity or seed
     args = frozen["args"].copy()
-    if name in CE_STATS_PROFILES:
+    if name in COMBINED_PR138_PROFILES:
+        if tuple(args[-7:]) != COMBINED_PR138_FLAGS:
+            raise ValueError("combined PR#138 arm requires exact appended LCE and compact-layout flags")
+        del args[-7:]
+        if HEAD_FLAG in args:
+            raise ValueError("combined PR#138 arm must omit --lm-head-token-chunk-size")
+        layout_idx = args.index("--pipeline-model-parallel-layout") + 1
+        if args[layout_idx] != COMBINED_PR138_LAYOUT:
+            raise ValueError(f"combined PR#138 arm requires exact layout {COMBINED_PR138_LAYOUT}")
+        args[layout_idx] = COMBINED_10101210_LAYOUT
+        mlp_idx = args.index("shared_experts") + 1
+        if args[mlp_idx] != "mlp":
+            raise ValueError("combined PR#138 arm requires exact 'mlp' appended to --recompute-modules")
+        del args[mlp_idx]
+        idx = args.index(REPLAY_FLAG)
+        args[idx:idx] = [HEAD_FLAG, "512"]
+        if seed:
+            if option(args, "--train-iters") != str(PROFILE_STEPS):
+                raise ValueError("combined PR#138 seed requires exactly four updates")
+            args[args.index("--train-iters") + 1] = str(PERFORMANCE_WINDOWS[0][1])
+        elif option(args, "--train-iters") != str(PERFORMANCE_WINDOWS[0][1]):
+            raise ValueError("combined PR#138 warm26 screen requires exactly 26 updates")
+    elif name in CE_STATS_PROFILES:
         if args[-1:] != [CE_STATS_FLAG]:
             raise ValueError("saved CE arm requires the exact appended opt-in flag")
         args.pop()
@@ -4539,6 +4584,12 @@ def fc2_quiet_performance_profile(frozen):
                       time=time,
                      cpu_bind="map_ldom:0,1,2,3", mem_bind="local",
                      distribution="block:block", mpi="pmix", network="disable_rdzv_get", uenv_passthrough="ignore")
+    if name in COMBINED_PR138_PROFILES:
+        resources.pop("reservation")
+        resources.pop("nodelist")
+        resources.pop("cpus_per_task")
+        if name == COMBINED_PR138_SEED and frozen["cache"].get("mode") == "warm" and frozen["resources"].get("time") in ("00:40:00", PROFILE_TIME):
+            resources["time"] = frozen["resources"]["time"]
     procedure = dict(kind="probe" if cold and not seed else "cache_probe",
                      timeout=timing_child_timeout(name), gpu_identity_timeout=600,
                      validation="../validation/chonk_fnuz_oom.py", auxiliary_source=KDA_RELEASE)
@@ -4550,7 +4601,19 @@ def fc2_quiet_performance_profile(frozen):
     images = (PRIMUS268_IMAGE,) if primus else (CK_IMAGE, PRIMUS268_IMAGE) if image_parity else (CK_IMAGE,)
     snapshot = tuple(frozen["source_snapshot"][k] for k in ("tree", "sha256", "manifest_sha256"))
     expected_generation = None if cold else FC2_PRIMUS_GENERATION if primus else FC2_QUIET_GENERATION
-    if name in CE_STATS_PROFILES:
+    expected_mode = (frozen["cache"].get("mode")
+                     if name == COMBINED_PR138_SEED and frozen["cache"].get("mode") in ("cold", "warm")
+                     else ("cold" if cold else "warm"))
+    if name in COMBINED_PR138_PROFILES:
+        snapshots, commit = (COMBINED_PR138_SNAPSHOT,), COMBINED_PR138_SOURCE
+        if name == COMBINED_PR138_TIMING:
+            expected_mode = "warm"
+            expected_generation = COMBINED_PR138_WARM_PIN[0]
+        elif expected_mode == "warm":
+            expected_generation = frozen["cache"].get("generation")
+            if not re.fullmatch(r"[a-f0-9]{64}", expected_generation or ""):
+                raise ValueError("combined warm diagnostic requires an exact 64-hex cache generation")
+    elif name in CE_STATS_PROFILES:
         snapshots, commit = (CE_STATS_SNAPSHOT,), CE_STATS_SOURCE
     if name == CE_STATS_TIMING:
         expected_generation = frozen["cache"].get("generation")
@@ -4569,19 +4632,21 @@ def fc2_quiet_performance_profile(frozen):
         if execution_inputs["gemm_tuning"].pop(experiment_inputs.WGRAD_TABLE, None) != WGRAD_TABLE_SHA:
             raise ValueError("unexpected fused LM-head wgrad table")
         prepare.append(WGRAD_PREPARE)
+    expected_env = COMBINED_PR138_ENV if name in COMBINED_PR138_PROFILES else FC2_QUIET_ENV
     if (frozen["resources"] != resources or frozen["launch"] != {"submit": True, "job_id": None}
             or frozen["procedure"] != procedure
-            or frozen["cache"].get("mode") != ("cold" if cold else "warm")
+            or frozen["cache"].get("mode") != expected_mode
             or frozen["cache"].get("generation") != expected_generation
             or frozen["source"]["commit"] != commit
             or snapshot not in snapshots
-            or frozen["image"]["sha256"] not in images or not frozen.get("registry_image_path")
+            or frozen["image"]["sha256"] not in images
+            or (name not in COMBINED_PR138_PROFILES and not frozen.get("registry_image_path"))
             or frozen["scratch_root"] != "/dev/shm/apertus-amd"
             or frozen["entrypoint"] != "pretrain_gpt.py"
              or frozen["prepare"] != prepare
             or {"legacy_cache_inputs_sha256", "execution_environment"} & frozen.keys()
               or digest(args) not in args_digests
-             or digest(frozen["environment"]) != FC2_QUIET_ENV
+             or digest(frozen["environment"]) != expected_env
              or digest(execution_inputs) != FC2_QUIET_EXECUTION_PIN):
         raise ValueError("unexpected quiet FC2 performance inputs")
     return True
@@ -5135,7 +5200,7 @@ class StallCapture:
             self.beat.write_bytes(b"")
 
 
-def timing_update_counter(training, get_args, get_rerun, steps=TIMING_SCREEN_STEPS, trace=None, on_update=None):
+def timing_update_counter(training, get_args, get_rerun, steps=TIMING_SCREEN_STEPS, trace=None, on_update=None, on_start=None):
     """Check host update state without touching loss tensors or timing GPU work."""
     original = training.train_step
     bind = signature(original).bind if trace is not None else None
@@ -5149,6 +5214,8 @@ def timing_update_counter(training, get_args, get_rerun, steps=TIMING_SCREEN_STE
             if (live.save is not None or live.load is not None or live.train_iters != steps
                     or live.consumed_train_samples != 0):
                 raise ValueError("timing screen must start fresh without checkpoint I/O")
+            if on_start is not None:
+                on_start()
         rerun = get_rerun()
         before = rerun.rerun_count
         if trace is None:
@@ -6331,13 +6398,87 @@ def run_timing_screen(output, source, entrypoint, argv, frozen):
                 # Dump all Python stacks to the rank log if an update stalls; re-armed per update.
                 faulthandler.dump_traceback_later(UPDATE_STALL_DUMP_SECS, repeat=True)
 
+            def _parse_kv_kib(text, wanted):
+                out = {}
+                for line in text.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[0].rstrip(":") in wanted:
+                        try:
+                            out[parts[0].rstrip(":")] = int(parts[1]) * 1024
+                        except ValueError:
+                            pass
+                return out
+
             def record_allocator(update):
                 from torch import cuda
 
+                stats = cuda.memory_stats()
+                alloc = cuda.memory_allocated()
+                peak_alloc = cuda.max_memory_allocated()
+                reserved = cuda.memory_reserved()
+                peak_reserved = cuda.max_memory_reserved()
+                extra = {}
+                if frozen["experiment"] in COMBINED_PR138_PROFILES:
+                    try:
+                        hip_free, hip_total = cuda.mem_get_info()
+                        extra["hip_free_bytes"] = hip_free
+                        extra["hip_total_bytes"] = hip_total
+                        extra["non_pytorch_gpu_bytes"] = (hip_total - hip_free) - reserved
+                    except Exception:
+                        pass
+                    try:
+                        extra["proc_status"] = _parse_kv_kib(
+                            Path("/proc/self/status").read_text(),
+                            {"VmRSS", "RssAnon", "RssFile", "RssShmem", "VmPin", "VmLck"},
+                        )
+                    except Exception:
+                        pass
+                    if os.environ.get("LOCAL_RANK") == "0":
+                        try:
+                            extra["node_meminfo"] = _parse_kv_kib(
+                                Path("/proc/meminfo").read_text(),
+                                {"MemTotal", "MemFree", "MemAvailable", "Cached", "Shmem", "SReclaimable", "Unevictable", "AnonPages"},
+                            )
+                        except Exception:
+                            pass
+                        try:
+                            extra["dev_shm_used_bytes"] = shutil.disk_usage("/dev/shm").used
+                        except Exception:
+                            pass
+                        try:
+                            numa = {}
+                            for n in range(4):
+                                p = Path(f"/sys/devices/system/node/node{n}/meminfo")
+                                if p.exists():
+                                    vals = {}
+                                    for line in p.read_text().splitlines():
+                                        parts = line.split()
+                                        if len(parts) >= 4 and parts[2].rstrip(":") in {"MemTotal", "MemFree", "FilePages", "Shmem", "AnonPages"}:
+                                            vals[parts[2].rstrip(":")] = int(parts[3]) * 1024
+                                    numa[f"node{n}"] = vals
+                            extra["numa_meminfo"] = numa
+                        except Exception:
+                            pass
+                        try:
+                            drm = {}
+                            for card in sorted(Path("/sys/class/drm").glob("card*/device")):
+                                vram = card / "mem_info_vram_used"
+                                gtt = card / "mem_info_gtt_used"
+                                if vram.exists() or gtt.exists():
+                                    drm[card.parent.name] = {
+                                        "vram_used": int(vram.read_text().strip()) if vram.exists() else None,
+                                        "gtt_used": int(gtt.read_text().strip()) if gtt.exists() else None,
+                                    }
+                            extra["drm_mem"] = drm
+                        except Exception:
+                            pass
                 write_json(output / f"allocator-update-{update}-rank-{rank}.json", dict(
-                    rank=rank, update=update, allocated_bytes=cuda.memory_allocated(),
-                    peak_allocated_bytes=cuda.max_memory_allocated(), reserved_bytes=cuda.memory_reserved(),
-                    peak_reserved_bytes=cuda.max_memory_reserved(),
+                    rank=rank, update=update, allocated_bytes=alloc,
+                    peak_allocated_bytes=peak_alloc, reserved_bytes=reserved,
+                    peak_reserved_bytes=peak_reserved,
+                    num_alloc_retries=stats.get("num_alloc_retries", 0),
+                    num_ooms=stats.get("num_ooms", 0),
+                    **extra,
                     **({"te_stream_workspaces": observer["workspaces"]()} if stream_workspaces else {}),
                 ))
                 if stream_workspaces and not stall_capture:
@@ -6352,7 +6493,8 @@ def run_timing_screen(output, source, entrypoint, argv, frozen):
                 install_p2p_parity(training, numerics, stream_only, persist if image_parity else None)
             observer["updates"] = timing_update_counter(
                 training, get_args, get_rerun_state_machine, steps, trace,
-                on_update=record_allocator if frozen["experiment"] in (*VPP4_PROFILES, *VPP2_FITS) else None,
+                on_update=record_allocator if frozen["experiment"] in (*VPP4_PROFILES, *VPP2_FITS, *COMBINED_PR138_PROFILES) else None,
+                on_start=(lambda: record_allocator(0)) if frozen["experiment"] in COMBINED_PR138_PROFILES else None,
             )
 
         try:
@@ -6492,7 +6634,9 @@ def check_timing_screen(run):
         scope = "four-update fused-wgrad cache seed; not throughput"
     elif frozen["experiment"] == WGRAD_TIMING:
         scope = "standalone warm 26-update fused-wgrad screen; not a matched speedup"
-    elif frozen["experiment"] in (FC2_PRIMUS_SEED, CE_STATS_SEED):
+    elif frozen["experiment"] == COMBINED_PR138_TIMING:
+        scope = "standalone warm 26-update PR#138 compact [5,5,5,5,6,6,6,4] + mlp recompute + dc376f1 screen"
+    elif frozen["experiment"] in (FC2_PRIMUS_SEED, CE_STATS_SEED, COMBINED_PR138_SEED):
         scope = "four-update cold Primus 26.8 cache seed; not throughput"
     elif frozen["experiment"] == CE_STATS_TIMING:
         scope = "standalone warm 26-update saved-CE-statistics screen; not a matched speedup"
@@ -6565,7 +6709,7 @@ def check_timing_screen(run):
             hosts = [row["hostname"].split(".", 1)[0] for row in handoffs]
             if not (stream_wait or image_parity or primus_perf):
                 hosts.sort()
-            if hosts != FC2_PAD_REPRO_HOSTS.split(","):
+            if frozen["experiment"] not in COMBINED_PR138_PROFILES and hosts != FC2_PAD_REPRO_HOSTS.split(","):
                 raise ValueError("777846 reproduction ran on a different host set")
             result["hosts"] = hosts
         if (output / "checkpoints").exists() or (output / "checkpoints").is_symlink():
@@ -6595,7 +6739,16 @@ def check_timing_screen(run):
                 r"(?m)^\s*moe_deepep_num_sms\s+\.+\s+(\S+)\s*$", rank0_log
             ) != [option(frozen["args"], "--moe-deepep-num-sms", "20")]:
                 raise ValueError("Chonk run did not report the requested EP SM count")
-            if frozen["experiment"] in CE_STATS_PROFILES:
+            if frozen["experiment"] in COMBINED_PR138_PROFILES:
+                for flag, expected in (("fused_linear_cross_entropy", "True"),
+                                       ("fused_linear_cross_entropy_mode", "forward"),
+                                       ("moe_resident_fp8_fnuz_recompute_fc1", "True"),
+                                       ("moe_recompute_post_combine", "True"),
+                                       ("use_layer_wise_param_layout", "True"),
+                                       ("layer_wise_param_layout", "compact")):
+                    if re.findall(rf"(?m)^\s*{flag}\s+\.+\s+(\S+)\s*$", rank0_log) != [expected]:
+                        raise ValueError(f"combined PR#138 run did not report {flag}={expected}")
+            elif frozen["experiment"] in CE_STATS_PROFILES:
                 for flag, expected in (("lm_head_ce_save_stats", "True"),
                                        ("moe_resident_fp8_fnuz_recompute_fc1", "True"),
                                        ("moe_recompute_post_combine", "True")):
@@ -6635,7 +6788,7 @@ def check_timing_screen(run):
                 raise ValueError(f"Primus component provenance mismatch on rank {rank}")
             if (image_parity or primus_perf) and not re.search(r"UCCL_EP_TRANSPORT=cxi initialized", text):
                 raise ValueError(f"missing native UCCL/CXI initialization on rank {rank}")
-            if frozen["experiment"] in (*VPP4_PROFILES, *VPP2_FITS):
+            if frozen["experiment"] in (*VPP4_PROFILES, *VPP2_FITS, *COMBINED_PR138_PROFILES):
                 for update in range(1, steps + 1):
                     allocator = json.loads((output / f"allocator-update-{update}-rank-{rank}.json").read_text())
                     if (allocator["rank"] != rank or allocator["update"] != update
@@ -6658,6 +6811,7 @@ def check_timing_screen(run):
                          or (primus_perf and frozen["experiment"] not in CE_STATS_PROFILES
                              and row["sha256"] != FC2_PRIMUS_PAYLOAD)
                          or (frozen["experiment"] == WGRAD_TIMING and row["sha256"] != WGRAD_WARM_PIN[1])
+                         or (frozen["experiment"] == COMBINED_PR138_TIMING and row["sha256"] != COMBINED_PR138_WARM_PIN[1])
                         or (not primus_perf and (performance or frozen["experiment"] in (UPDATE2_EAGER, *WARM_LAYOUT_PROFILES))
                             and row["sha256"] != (FC2_QUIET_PAYLOAD if quiet_fc2
                                                   else FC2_PAD_PAYLOAD if frozen["experiment"] in FC2_PAD_PROFILES

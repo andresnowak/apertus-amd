@@ -1106,6 +1106,38 @@ The [launcher log](../artifacts/primus268-qualification/runs/chonk-vpp2-ep24-pos
 The job failed after 13 minutes 25 seconds and did not reach the 11–26 timing window.
 Keep both replays enabled at this layout and memory budget; neither rollback produced a steady-state throughput result.
 
+##### Combined PR #138 compact sharder and wave-balanced VPP2 (`[5,5,5,5,6,6,6,4]`): standalone warm result
+
+The [seed recipe](chonk-vpp2-combined-pr138-55556664-mlprecomp-primus268/experiment.toml) and [26-update warm recipe](chonk-vpp2-combined-pr138-55556664-mlprecomp-warm26-primus268/experiment.toml) combine five changes on Primus 26.8 (`c6430be1`, EP16, 24 EP SMs, fixed-seed forced-balanced routing, eager RCCL, blocking batched PP, both MoE replays):
+
+1. Megatron commit `22db10c85a5e` (`andres-org/AMD-Megatron-LM-MoE`, branch `experiment/amd-chonk-pr149-pr137-pr138-nopad`): ports `swiss-ai/Megatron-LM-MoE` PR #138 (`--layer-wise-param-layout compact`), PR #137 (`--fused-linear-cross-entropy --fused-linear-cross-entropy-chunk-size 4096 --fused-linear-cross-entropy-mode forward`), PR #149 (atomic-free SSSGLU), and unpadded FC2 (`N=1920`).
+2. `LD_PRELOAD=/apertus/cache/kittens-override/libkittens_cdna3_dc376f1.so` (SHA-256 `9f7977f6ccb1215f182cd624f8f0d7dcf07f05db9e5d25dbcfbed807203378a4`, built from `te_kittens` commit `dc376f1`): fixes `num_xcds=6` for MI300A (instead of 8 for MI300X) and adds a zero-spill `128×128` CDNA3 FP8 tile for unpadded `N=1920`.
+3. Wave-balanced `11/11/11/9` VPP=2 pipeline layout `[5,5,5,5,6,6,6,4]` (`Ettttt|ttttt|ttttt|ttttt|tttttt|tttttt|tttttt|ttttL`), minimizing the steady-state VPP=2 wave bottleneck `max_stage(c0_wave) + max_stage(c1_wave)`.
+4. Built-in dense-only `mlp` selective recomputation (`--recompute-modules layernorm linear_attn qkv shared_experts mlp`), which touches only the three leading dense layers on PP0 and cuts PP0 activation peaks by `-10.39 GiB/rank` at zero critical-path cost.
+5. Even DP row-sharding of `word_embeddings` and `output_layer` optimizer states via `--layer-wise-param-layout compact` (`0.50 GiB/rank` across all 16 DP ranks instead of `8.01 GiB` unsharded on `dp_rank=12`, which previously OOM-killed `rank 12` in update 2 under `[5,5,5,5,6,6,6,4]`).
+
+Cold seed job `827761` completed in `00:26:04` (`111.52 / 111.44 s` on updates 3–4, loss `10.29913`, grad norm `2.167`, zero retries/OOMs) and published verified warm cache generation `6b5e738a6638aa338444a9f554f3b3a27ff91334dd2a63ee971eaa29eeb08109` (payload SHA-256 `09b34e19747ee18a79e1e4c5f574e1a3ec53cca5459034697ed3df9312fe92c1`, 3,099 files, 387 Triton objects).
+Four-update warm diagnostic job `827802` (`00:18:20`, 26.89 kW, `CallTimer` active) verified `111.12 / 110.89 s` (`2,359.01 / 2,364.06 tokens/s/GPU`) with PP1/PP2/PP3 CallTimer busy times balanced within `1.7%` (`95.49 / 96.78 / 97.27 s`, while PP0 sits at `82.98 s`).
+
+Standalone 26-update warm timing job `827872` completed in `00:58:51` (`COMPLETED 0:0`, 16 single-group nodes `nid[002666..002738]`, `129.10 MJ` / `36.56 kW`, exact warm cache hydration on all 64 ranks, zero skipped/NaN updates, zero allocator retries or OOMs):
+
+| Window | Aggregate tokens/s/GPU | Mean s/update | Median s/update | Min–max s/update | Peak update |
+|---|---:|---:|---:|---:|---:|
+| 11–26 (16 updates) | **2,365.08** | 110.839 | 110.824 | 110.632–111.107 | `u20`: 110.632 s (2,369.50 tok/s/GPU, 112.3 TFLOP/s/GPU, 11.34% MFU) |
+
+This improves on prior standalone MI300A best `808116` (`128.667 s` / `2,037.39 tokens/s/GPU`) by **-17.83 s (+16.08%)** and beats 64× GH200 Daint `5530059` (`119.90 s` / `2,186.34 tokens/s/GPU`) by **-9.06 s (+8.18%)**.
+Per-update allocator and NUMA telemetry across all 64 ranks × 26 updates quantify the available memory headroom for real-world **expert load-balancing skewness** (`S = T_recv / T_avg` on the hottest EP rank, where `resident_fp8.py` saves `0.115 GiB × S` per in-flight MoE layer-microbatch plus `~2.05 GiB × S` active-layer transient with `~1.05×` allocator overhead):
+
+| Stage | In-flight MoE layer-mbs | Max `pk_alloc` (GiB) | Max `pk_res` (GiB) | Min `MemAvail` (GiB) | Skew slope (`GiB / +1.0×`) | Worst `node0` headroom (`S_max`) | Worst `node1–3` headroom (`S_max`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| PP0 | `2×8 + 6×4 = 40` | 63.15 | **66.92** | 67.4 | +6.98 | `10.3 GiB` (**2.48×**) | `14.1 GiB` (**3.03×**) |
+| PP1 | `5×7 + 6×3 = 53` | 65.78 | **68.73** | 63.6 | +8.55 | `8.5 GiB` (**2.00×**) | `14.2 GiB` (**2.66×**) |
+| PP2 | `5×6 + 6×2 = 42` | 59.13 | **61.91** | 90.7 | +7.22 | `14.8 GiB` (**3.04×**) | `21.3 GiB` (**3.94×**) |
+| PP3 | `5×5 + 4×1 = 29` | 56.78 | **62.27** | 91.0 | +5.65 | `16.2 GiB` (**3.87×**) | `20.7 GiB` (**4.65×**) |
+
+Under `--mem-bind=local`, `local_rank=0` (`NUMA node0`) is the tightest socket because Linux places `/dev/shm` and file page cache on `node0`, yet even the worst-case `PP1 node0` socket sustains up to **2.00×** single-rank expert routing skew (`2.66×+` on `node1–3`) with zero OOMs.
+An ablation (`827860`) disabling `--moe-resident-fp8-fnuz-recompute-fc1` globally on the exact `827802` stack confirmed that retaining FP8 rowwise `aq` (`+0.242 GiB / MoE-layer-mb`) adds `+10.4 / +13.6 GiB` on PP0/PP1 at `1.0×` uniform load, triples the skew slope (`+22.0 GiB / +1.0×` on PP1), and triggers a Linux OOM kill 29 s into update 2 (`nid002670`, PP0 `rank 11`), so `--moe-resident-fp8-fnuz-recompute-fc1` must stay enabled globally.
+
 ##### Saved cross-entropy statistics: component test and seed
 
 The [saved-CE-statistics benchmark](chonk-lm-head-ce-stats-benchmark-primus268/experiment.toml) compares stock loss replay with the saved-row-statistics path from signed Megatron `da176f7e69db` on one MI300A.

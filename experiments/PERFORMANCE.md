@@ -66,7 +66,16 @@ Keep checkpoint loading and real-data runs separate from mock-data throughput co
 For the extended KDA baseline, run two 60-update warm-cache repetitions and report both updates 11–26 and the preselected 45–60 window.
 The extension follows timing drift in the initial 26-update run; apply the same duration and windows to subsequent optimization comparisons.
 
-### Best standalone warm screen on MI300A (2026-12-15)
+### Best standalone warm screen on MI300A (2026-12-28)
+
+Job `827872` measured **2,365.08 tokens/s/GPU** at **110.839 s/update** (median **110.824 s**, min–max **110.632–111.107 s**, **112.1 TFLOP/s/GPU**, **11.32% MFU**) over updates **11–26** on 16 nodes / 64 MI300As.
+It used the [combined PR #138 compact-sharder + wave-balanced `[5,5,5,5,6,6,6,4]` warm26 recipe](chonk-vpp2-combined-pr138-55556664-mlprecomp-warm26-primus268/experiment.toml) on Primus 26.8 (`c6430be1`), Megatron `22db10c85a5e`, and the `dc376f1` CDNA3 FP8 kernel preload (`num_xcds=6`, zero-spill `128×128` for unpadded `N=1920`).
+All 26 updates were finite and unskipped with zero allocator retries or OOMs, and the timing window retains all 16 samples.
+Compared against the prior standalone MI300A best `808116` (**2,037.39 tokens/s/GPU**, 128.667 s/update) and 64× GH200 Daint `5530059` (**2,186.34 tokens/s/GPU**, 119.90 s/update), this is **+16.08%** faster than `808116` and **+8.18%** faster than GH200.
+See the [verified result and expert-skew memory budget](EXPERIMENTS.md#combined-pr-138-compact-sharder-and-wave-balanced-vpp2-55556664-standalone-warm-result) for source, cache, wave balance, and NUMA headroom evidence.
+This is a single-run standalone screen with forced-balanced routing, not a two-repeat production qualification.
+
+### Prior standalone warm screens on MI300A (2026-12-15)
 
 Job `808116` measured **2,037.39 tokens/s/GPU** at **128.667 s/update** over updates **11–26** on 16 nodes / 64 MI300As.
 It used the [fused FP32 weight-gradient recipe](chonk-vpp2-ep24-fused-wgrad-warm26-primus268/experiment.toml) with saved cross-entropy statistics and the same workload and placement as `807665`.
