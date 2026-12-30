@@ -1170,6 +1170,8 @@ Reclaiming `5.35 GiB/node` of `/dev/shm` also widens the measured **expert load-
 
 Even the tightest socket (`PP1 node0`) now sustains **2.25×** single-rank expert routing skew (up from `2.00×` in `827872`) and `2.71×+` on `node1–3` with zero xGMI spills and zero OOMs.
 
+![Per-node unified HBM memory usage and per-socket headroom in job 831208](../site/figures/chonk-831208-node-memory.png)
+
 ##### Saved cross-entropy statistics: component test and seed
 
 The [saved-CE-statistics benchmark](chonk-lm-head-ce-stats-benchmark-primus268/experiment.toml) compares stock loss replay with the saved-row-statistics path from signed Megatron `da176f7e69db` on one MI300A.
