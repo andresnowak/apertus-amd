@@ -1138,6 +1138,38 @@ Per-update allocator and NUMA telemetry across all 64 ranks × 26 updates quanti
 Under `--mem-bind=local`, `local_rank=0` (`NUMA node0`) is the tightest socket because Linux places `/dev/shm` and file page cache on `node0`, yet even the worst-case `PP1 node0` socket sustains up to **2.00×** single-rank expert routing skew (`2.66×+` on `node1–3`) with zero OOMs.
 An ablation (`827860`) disabling `--moe-resident-fp8-fnuz-recompute-fc1` globally on the exact `827802` stack confirmed that retaining FP8 rowwise `aq` (`+0.242 GiB / MoE-layer-mb`) adds `+10.4 / +13.6 GiB` on PP0/PP1 at `1.0×` uniform load, triples the skew slope (`+22.0 GiB / +1.0×` on PP1), and triggers a Linux OOM kill 29 s into update 2 (`nid002670`, PP0 `rank 11`), so `--moe-resident-fp8-fnuz-recompute-fc1` must stay enabled globally.
 
+##### Tuned chunk=4096 LCE and `AMD_COMGR_CACHE=0` (`831178` / `831208`): standalone warm result
+
+The [seed recipe](chonk-vpp2-pr138-55556664-lce4096-nocomgr-primus268/experiment.toml) and [26-update warm recipe](chonk-vpp2-pr138-55556664-lce4096-nocomgr-warm26-primus268/experiment.toml) add two targeted fixes on top of the `827872` stack without changing model code or numericals:
+
+1. **Tuned `chunk=4096` 3-GEMM Forward LCE (`inputs/gemm-tuning/829397-lce4096/tunableop.csv`, SHA-256 `d021b34a...`):** Adds the three tuned PyTorch `TunableOp` entries for the `[4096, 3584] × [3584, 200064]` forward/dgrad/wgrad GEMMs (1-GPU Primus 26.8 tuning job `829397`; `hipblaslt.csv` from `777797` was already optimal).
+   Bounded 16-node Kineto profiling (`829488`, rank 48) verified that these three entries cut PP3 LCE time by **-9.36 s/update** (`LCE_fwd 527.5 → 218.2 ms`, `LCE_dgrad 421.4 → 170.2 ms`, `LCE_wgrad 210.9 → 186.2 ms` across 16 steady calls), dropping PP3 active time from `97.28 s` to `88.18 s`.
+2. **`AMD_COMGR_CACHE=0` (NUMA `node0` xGMI-spill fix):** Earlier LCE-tuned runs without this flag (`829448`, `829481`, `829488`) exposed a hidden MI300A NUMA trap: `4 × 1.27 GiB = 5.09 GiB` of write-only ROCm `xdg/comgr` JIT cache landed in `/dev/shm` (`93%` on `NUMA node0`, verified by 1-node mini-Chonk probe `831164`), pushing `PP1 node0 MemFree` down to `1.0–3.3 GiB`.
+   Because `amdgpu` TTM GTT ignores CPU `MPOL_BIND` (`--mem-bind=local`) and silently falls back to remote NUMA nodes over xGMI, isolated memory-bandwidth kernels on `local_rank=0` (`chunk_kda_bwd_kernel_intra`) slowed up to `5.7×` and stalled all 16 PP1 ranks at `UCCL cached_notify`.
+   Setting `AMD_COMGR_CACHE=0` (verified on 1 GPU in job `831176`: `91 MiB → 0 B`, `3.06 → 1.63 s`) cuts `/dev/shm` from `7.34–7.50 GiB` to **`1.99–2.16 GiB`** (`-5.35 GiB/node`), removes `xdg/comgr` disk write overhead during cold compilation (`-20 s` on `u1+u2`), and completely eliminates the `node0` xGMI spill.
+
+Cold seed job `831178` completed in `00:25:27` (`u3 = 105.631 s`, `u4 = 105.645 s` / `2,481.36 tokens/s/GPU`, loss `10.29914`, grad norm `2.167`, zero retries/OOMs, PP1/PP2/PP3 active `96.26 / 96.86 / 88.18 s`) and published verified warm cache generation `5ea8fc7c69c12111f093c62616ac286bcaac59b7796360109e258e2f111c1718` (payload SHA-256 `006806b291a319217301be76684e060769499ddf5e87e1c9d594633938085f41`).
+
+Standalone 26-update warm timing job `831208` completed in `00:56:02` (`COMPLETED 0:0`, 16 single-group nodes `nid[002936..002990]`, `124.38 MJ` / `37.00 kW`, exact warm cache hydration on all 64 ranks, exact loss/grad-norm parity `u1=12.69875/2.184`, `u2=12.69722/2.191`, `u3=11.91753/2.188`, `u4=10.29979/2.166`, zero skipped/NaN updates, zero allocator retries or OOMs):
+
+| Window | Aggregate tokens/s/GPU | Mean s/update | Median s/update | Min–max s/update | Peak update |
+|---|---:|---:|---:|---:|---:|
+| 11–26 (16 updates) | **2,507.35** | **104.550** | **104.561** | **104.356–104.820** | `u14`: 104.356 s (2,512.03 tok/s/GPU, 119.1 TFLOP/s/GPU, 12.03% MFU) |
+
+This improves on `827872` (`110.839 s` / `2,365.08 tokens/s/GPU`) by **-6.29 s (+6.02%)**, on prior standalone MI300A best `808116` (`128.667 s` / `2,037.39 tokens/s/GPU`) by **-24.12 s (+23.07%)**, and on 64× GH200 Daint `5530059` (`119.90 s` / `2,186.34 tokens/s/GPU`) by **-15.35 s (+14.68%)**, while reducing total 26-update energy from `129.10 MJ` to `124.38 MJ` (**-3.7%**).
+Every single update in window `11–26` exceeded `2,500 tokens/s/GPU` (`2,500.89–2,512.03`, mean `118.84 TFLOP/s/GPU`, `12.00% MFU`).
+
+Reclaiming `5.35 GiB/node` of `/dev/shm` also widens the measured **expert load-balancing skewness** margin across all 64 ranks × 26 updates (`-4.0 GiB` OS watermark reserve):
+
+| Stage | In-flight MoE layer-mbs | Max `pk_alloc` (GiB) | Max `pk_res` (GiB) | Min `MemAvail` (GiB) | Skew slope (`GiB / +1.0×`) | Worst `node0` headroom (`S_max`) | Worst `node1–3` headroom (`S_max`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| PP0 | `2×8 + 6×4 = 40` | 63.15 | **66.87** | **72.2** (+4.8) | +6.98 | **`12.2 GiB` (2.74×)** | **`16.7 GiB` (3.39×)** |
+| PP1 | `5×7 + 6×3 = 53` | 65.78 | **68.65** | **68.8** (+5.3) | +8.55 | **`10.7 GiB` (2.25×)** | **`14.6 GiB` (2.71×)** |
+| PP2 | `5×6 + 6×2 = 42` | 59.13 | **61.83** | **96.3** (+5.6) | +7.22 | **`17.6 GiB` (3.44×)** | **`21.2 GiB` (3.94×)** |
+| PP3 | `5×5 + 4×1 = 29` | 56.78 | **62.05** | **96.2** (+5.2) | +5.65 | **`16.3 GiB` (3.88×)** | **`22.7 GiB` (5.01×)** |
+
+Even the tightest socket (`PP1 node0`) now sustains **2.25×** single-rank expert routing skew (up from `2.00×` in `827872`) and `2.71×+` on `node1–3` with zero xGMI spills and zero OOMs.
+
 ##### Saved cross-entropy statistics: component test and seed
 
 The [saved-CE-statistics benchmark](chonk-lm-head-ce-stats-benchmark-primus268/experiment.toml) compares stock loss replay with the saved-row-statistics path from signed Megatron `da176f7e69db` on one MI300A.

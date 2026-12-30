@@ -100,7 +100,11 @@ WGRAD_SEED = "chonk-vpp2-ep24-fused-wgrad-seed-primus268"
 WGRAD_TIMING = "chonk-vpp2-ep24-fused-wgrad-warm26-primus268"
 COMBINED_PR138_SEED = "chonk-vpp2-combined-pr138-55556664-mlprecomp-primus268"
 COMBINED_PR138_TIMING = "chonk-vpp2-combined-pr138-55556664-mlprecomp-warm26-primus268"
-COMBINED_PR138_PROFILES = (COMBINED_PR138_SEED, COMBINED_PR138_TIMING)
+COMBINED_PR138_LCE4096_SEED = "chonk-vpp2-pr138-55556664-lce4096-nocomgr-primus268"
+COMBINED_PR138_LCE4096_TIMING = "chonk-vpp2-pr138-55556664-lce4096-nocomgr-warm26-primus268"
+COMBINED_PR138_LCE4096_PROFILES = (COMBINED_PR138_LCE4096_SEED, COMBINED_PR138_LCE4096_TIMING)
+COMBINED_PR138_SEEDS = (COMBINED_PR138_SEED, COMBINED_PR138_LCE4096_SEED)
+COMBINED_PR138_PROFILES = (COMBINED_PR138_SEED, COMBINED_PR138_TIMING, *COMBINED_PR138_LCE4096_PROFILES)
 COMBINED_PR138_LAYOUT = "Ettttt|ttttt|ttttt|ttttt|tttttt|tttttt|tttttt|ttttL"
 COMBINED_10101210_LAYOUT = "Etttt|tttt|ttttt|ttttt|tttttt|tttttt|ttttttt|tttttL"
 COMBINED_PR138_FLAGS = (
@@ -119,9 +123,15 @@ COMBINED_PR138_WARM_PIN = (
     "6b5e738a6638aa338444a9f554f3b3a27ff91334dd2a63ee971eaa29eeb08109",
     "09b34e19747ee18a79e1e4c5f574e1a3ec53cca5459034697ed3df9312fe92c1",
 )
+COMBINED_PR138_LCE4096_WARM_PIN = (
+    "5ea8fc7c69c12111f093c62616ac286bcaac59b7796360109e258e2f111c1718",
+    "006806b291a319217301be76684e060769499ddf5e87e1c9d594633938085f41",
+)
 COMBINED_PR138_ENV = "bb28a237cbafa61e0c39bc5e2186b218d53a0fd395a2ee920a6f8e0e24273cec"
+COMBINED_PR138_LCE4096_ENV = "ea0216d90424e24af982ebca9f0a4d3ec8ac815563b35189323fee82e6e0ae61"
+COMBINED_PR138_LCE4096_EXECUTION_PIN = "9358be3290de5240bfe0a075a19a9c7c8a7de202e1e48ae9773825deef4e9e1d"
 WGRAD_PROFILES = (WGRAD_SEED, WGRAD_TIMING)
-CE_STATS_SEEDS = (CE_STATS_SEED, WGRAD_SEED, COMBINED_PR138_SEED)
+CE_STATS_SEEDS = (CE_STATS_SEED, WGRAD_SEED, *COMBINED_PR138_SEEDS)
 CE_STATS_PROFILES = (CE_STATS_SEED, CE_STATS_TIMING, *WGRAD_PROFILES, *COMBINED_PR138_PROFILES)
 WGRAD_SOURCE_PIN = (
     "febe20685c799f38a82fe4487962366f51282f02",
@@ -245,7 +255,7 @@ VPP2_BATCHED_TUNED_ROCPROF = "chonk-vpp2-bat-tuned-rocprof-m0aa4b4f0546b-i910bfc
 # profiled processes share each PP3 node's RAM.
 VPP2_CALLS_ROCPROF = "chonk-vpp2-pp3-calls-rocprof-m0aa4b4f0546b-i910bfcf936d3"
 LOADED_TUNING_PROFILES = (VPP2_BATCHED_TUNED_ROCPROF, VPP2_CALLS_ROCPROF, *MEM_BIND_PROFILES)
-CALL_TIMER_PROFILES = (VPP2_CALLS_ROCPROF, *MEM_BIND_PROFILES, COMBINED_PR138_SEED)
+CALL_TIMER_PROFILES = (VPP2_CALLS_ROCPROF, *MEM_BIND_PROFILES, *COMBINED_PR138_SEEDS)
 ROCPROF_PROFILES = (EAGER_ROCPROF, BATCHED_P2P_ROCPROF, VPP4_ROCPROF, VPP2_OVERLAP_ROCPROF, VPP2_TUNED_ROCPROF,
                     VPP2_BATCHED_TUNED_ROCPROF, VPP2_CALLS_ROCPROF, VPP2_FC2_PAD_ROCPROF, FC2_PRIMUS_STAGE_EP)
 # ROCprof on every PP3 rank plus one per other stage, with per-call ranges over CALLS_PROFILE_CALLS calls.
@@ -4588,7 +4598,7 @@ def fc2_quiet_performance_profile(frozen):
         resources.pop("reservation")
         resources.pop("nodelist")
         resources.pop("cpus_per_task")
-        if name == COMBINED_PR138_SEED and frozen["cache"].get("mode") == "warm" and frozen["resources"].get("time") in ("00:40:00", PROFILE_TIME):
+        if name in COMBINED_PR138_SEEDS and frozen["cache"].get("mode") == "warm" and frozen["resources"].get("time") in ("00:40:00", PROFILE_TIME):
             resources["time"] = frozen["resources"]["time"]
     procedure = dict(kind="probe" if cold and not seed else "cache_probe",
                      timeout=timing_child_timeout(name), gpu_identity_timeout=600,
@@ -4602,13 +4612,16 @@ def fc2_quiet_performance_profile(frozen):
     snapshot = tuple(frozen["source_snapshot"][k] for k in ("tree", "sha256", "manifest_sha256"))
     expected_generation = None if cold else FC2_PRIMUS_GENERATION if primus else FC2_QUIET_GENERATION
     expected_mode = (frozen["cache"].get("mode")
-                     if name == COMBINED_PR138_SEED and frozen["cache"].get("mode") in ("cold", "warm")
+                     if name in COMBINED_PR138_SEEDS and frozen["cache"].get("mode") in ("cold", "warm")
                      else ("cold" if cold else "warm"))
     if name in COMBINED_PR138_PROFILES:
         snapshots, commit = (COMBINED_PR138_SNAPSHOT,), COMBINED_PR138_SOURCE
         if name == COMBINED_PR138_TIMING:
             expected_mode = "warm"
             expected_generation = COMBINED_PR138_WARM_PIN[0]
+        elif name == COMBINED_PR138_LCE4096_TIMING:
+            expected_mode = "warm"
+            expected_generation = COMBINED_PR138_LCE4096_WARM_PIN[0]
         elif expected_mode == "warm":
             expected_generation = frozen["cache"].get("generation")
             if not re.fullmatch(r"[a-f0-9]{64}", expected_generation or ""):
@@ -4632,7 +4645,10 @@ def fc2_quiet_performance_profile(frozen):
         if execution_inputs["gemm_tuning"].pop(experiment_inputs.WGRAD_TABLE, None) != WGRAD_TABLE_SHA:
             raise ValueError("unexpected fused LM-head wgrad table")
         prepare.append(WGRAD_PREPARE)
-    expected_env = COMBINED_PR138_ENV if name in COMBINED_PR138_PROFILES else FC2_QUIET_ENV
+    expected_env = (COMBINED_PR138_LCE4096_ENV if name in COMBINED_PR138_LCE4096_PROFILES
+                    else COMBINED_PR138_ENV if name in COMBINED_PR138_PROFILES else FC2_QUIET_ENV)
+    expected_execution_pin = (COMBINED_PR138_LCE4096_EXECUTION_PIN
+                              if name in COMBINED_PR138_LCE4096_PROFILES else FC2_QUIET_EXECUTION_PIN)
     if (frozen["resources"] != resources or frozen["launch"] != {"submit": True, "job_id": None}
             or frozen["procedure"] != procedure
             or frozen["cache"].get("mode") != expected_mode
@@ -4647,7 +4663,7 @@ def fc2_quiet_performance_profile(frozen):
             or {"legacy_cache_inputs_sha256", "execution_environment"} & frozen.keys()
               or digest(args) not in args_digests
              or digest(frozen["environment"]) != expected_env
-             or digest(execution_inputs) != FC2_QUIET_EXECUTION_PIN):
+             or digest(execution_inputs) != expected_execution_pin):
         raise ValueError("unexpected quiet FC2 performance inputs")
     return True
 
@@ -6636,7 +6652,9 @@ def check_timing_screen(run):
         scope = "standalone warm 26-update fused-wgrad screen; not a matched speedup"
     elif frozen["experiment"] == COMBINED_PR138_TIMING:
         scope = "standalone warm 26-update PR#138 compact [5,5,5,5,6,6,6,4] + mlp recompute + dc376f1 screen"
-    elif frozen["experiment"] in (FC2_PRIMUS_SEED, CE_STATS_SEED, COMBINED_PR138_SEED):
+    elif frozen["experiment"] == COMBINED_PR138_LCE4096_TIMING:
+        scope = "standalone warm 26-update PR#138 compact [5,5,5,5,6,6,6,4] + tuned LCE4096 + AMD_COMGR_CACHE=0 screen"
+    elif frozen["experiment"] in (FC2_PRIMUS_SEED, CE_STATS_SEED, *COMBINED_PR138_SEEDS):
         scope = "four-update cold Primus 26.8 cache seed; not throughput"
     elif frozen["experiment"] == CE_STATS_TIMING:
         scope = "standalone warm 26-update saved-CE-statistics screen; not a matched speedup"
@@ -6812,6 +6830,7 @@ def check_timing_screen(run):
                              and row["sha256"] != FC2_PRIMUS_PAYLOAD)
                          or (frozen["experiment"] == WGRAD_TIMING and row["sha256"] != WGRAD_WARM_PIN[1])
                          or (frozen["experiment"] == COMBINED_PR138_TIMING and row["sha256"] != COMBINED_PR138_WARM_PIN[1])
+                         or (frozen["experiment"] == COMBINED_PR138_LCE4096_TIMING and row["sha256"] != COMBINED_PR138_LCE4096_WARM_PIN[1])
                         or (not primus_perf and (performance or frozen["experiment"] in (UPDATE2_EAGER, *WARM_LAYOUT_PROFILES))
                             and row["sha256"] != (FC2_QUIET_PAYLOAD if quiet_fc2
                                                   else FC2_PAD_PAYLOAD if frozen["experiment"] in FC2_PAD_PROFILES
